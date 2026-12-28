@@ -1,0 +1,21 @@
+# Blood & build outputs
+target/
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.o
+*.obj
+*.pdb
+*.ll
+
+# Local Blood store / cache
+.blood/
+blood-db/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

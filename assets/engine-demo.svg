@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 360" width="860" height="360" role="img" aria-label="Black and white shell console simulation of the BloodChat post-quantum P2P engine">
+  <defs>
+    <style>
+      .frame { fill: #000000; stroke: #3f3f46; stroke-width: 1.4; }
+      .bar { fill: #0a0a0c; }
+      .sep { stroke: #27272a; stroke-width: 1; }
+      .title { fill: #d4d4d8; font: 600 11.5px ui-monospace, "Cascadia Mono", "Consolas", Menlo, monospace; }
+      .mono { font: 500 12px ui-monospace, "Cascadia Mono", "Consolas", Menlo, monospace; }
+      .w { fill: #ffffff; }
+      .b { fill: #ffffff; font-weight: 700; }
+      .m { fill: #a1a1aa; }
+      .d { fill: #71717a; }
+      .inv-bg { fill: #ffffff; }
+      .inv-tx { fill: #000000; font: 700 10.5px ui-monospace, "Cascadia Mono", "Consolas", Menlo, monospace; }
+      .ln { opacity: 0; animation: stepIn 0.22s ease-out forwards; }
+      .s1  { animation-delay: 0.15s; }
+      .s2  { animation-delay: 0.65s; }
+      .s3  { animation-delay: 1.15s; }
+      .s4  { animation-delay: 1.65s; }
+      .s5  { animation-delay: 2.20s; }
+      .s6  { animation-delay: 2.75s; }
+      .s7  { animation-delay: 3.30s; }
+      .s8  { animation-delay: 3.85s; }
+      .s9  { animation-delay: 4.45s; }
+      .s10 { animation-delay: 5.00s; }
+      .s11 { animation-delay: 5.55s; }
+      .cur { fill: #ffffff; animation: blink 1s steps(1, end) infinite; }
+      @keyframes stepIn {
+        from { opacity: 0; transform: translateY(3px); }
+        to   { opacity: 1; transform: translateY(0); }
+      }
+      @keyframes blink {
+        0%, 49%   { opacity: 1; }
+        50%, 100% { opacity: 0; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .ln { opacity: 1; animation: none; }
+        .cur { opacity: 1; animation: none; }
+      }
+    </style>
+  </defs>
+
+  <!-- Monochrome Shell Frame -->
+  <rect class="frame" x="1" y="1" width="858" height="358" rx="8" />
+  <rect class="bar" x="2" y="2" width="856" height="32" rx="7" />
+  <line class="sep" x1="2" y1="34" x2="858" y2="34" />
+
+  <!-- Minimal Console Header -->
+  <rect class="inv-bg" x="14" y="10" width="22" height="16" rx="2" />
+  <text x="18" y="21.5" class="inv-tx">$&gt;</text>
+  <text x="46" y="21.5" class="title">bloodchat-sim — sans-io engine trace (seed=42 · mono)</text>
+  <text x="794" y="21.5" class="d mono">[ - ] [ x ]</text>
+
+  <!-- Console Simulation Output -->
+  <g class="mono" transform="translate(18, 60)">
+    <g class="ln s1">
+      <text x="0" y="0"><tspan class="b">$ </tspan><tspan class="w">bloodchat-sim --seed 42 --peers 2 --routing DirectThenI2pRelay</tspan></text>
+    </g>
+
+    <g class="ln s2">
+      <text x="0" y="25"><tspan class="d">00.00s </tspan><tspan class="b">[core]     </tspan><tspan class="m">PQNoise_XX init  kem=X25519+ML-KEM-768  aead=ChaCha20-Poly1305</tspan></text>
+    </g>
+
+    <g class="ln s3">
+      <text x="0" y="50"><tspan class="d">00.04s </tspan><tspan class="b">[identity] </tspan><tspan class="m">PeerA=4a1f..9c02  PeerB=7f9a..31e8  keystore=Argon2id (unlocked)</tspan></text>
+    </g>
+
+    <g class="ln s4">
+      <text x="0" y="75"><tspan class="d">00.09s </tspan><tspan class="b">[p2p]      </tspan><tspan class="m">direct dial PeerA -&gt; PeerB ... </tspan><tspan class="b">NAT_BLOCKED</tspan></text>
+    </g>
+
+    <g class="ln s5">
+      <text x="0" y="100"><tspan class="d">00.12s </tspan><tspan class="b">[i2p_relay]</tspan><tspan class="m"> fallback SAMv3.3 127.0.0.1:7656 -&gt; 7f9a..31e8.b32.i2p (loopback)</tspan></text>
+    </g>
+
+    <g class="ln s6">
+      <text x="0" y="125"><tspan class="d">00.41s </tspan><tspan class="b">[pqnoise]  </tspan><tspan class="w">HANDSHAKE OK</tspan><tspan class="m">  pk=1184B ct=1088B  forward_secret=true  hndl=safe</tspan></text>
+    </g>
+
+    <g class="ln s7">
+      <text x="0" y="150"><tspan class="d">00.43s </tspan><tspan class="b">[mux]      </tspan><tspan class="m">extensions: bc/identity/1  bc/rooms/1  bc/sync/1  bc/media/1</tspan></text>
+    </g>
+
+    <g class="ln s8">
+      <text x="0" y="175"><tspan class="d">00.48s </tspan><tspan class="b">[rooms]    </tspan><tspan class="w">PeerA -&gt; send("hello")</tspan><tspan class="m"> -&gt; AEAD 128B -&gt; relay sees: 0x9f3a..c0 </tspan><tspan class="b">[BLIND]</tspan></text>
+    </g>
+
+    <g class="ln s9">
+      <text x="0" y="200"><tspan class="d">00.82s </tspan><tspan class="b">[rooms]    </tspan><tspan class="w">PeerB &lt;- recv dag:#e4b10</tspan><tspan class="m">  sig=Ed25519 OK  plain="hello"  bsqlite=ok</tspan></text>
+    </g>
+
+    <g class="ln s10">
+      <text x="0" y="225"><tspan class="d">00.85s </tspan><tspan class="b">[media]    </tspan><tspan class="m">SFrame RFC 9605 datagram lane ready  </tspan><tspan class="w">clearnet_leaks=0  allocs=0</tspan></text>
+    </g>
+
+    <g class="ln s11">
+      <text x="0" y="256"><tspan class="b">$ </tspan><tspan class="m">_</tspan></text>
+      <rect class="cur" x="14" y="244" width="8" height="15" />
+    </g>
+  </g>
+
+  <!-- Footer Status Bar -->
+  <line class="sep" x1="2" y1="328" x2="858" y2="328" />
+  <text x="18" y="346" class="d mono">SANS-IO CORE  |  HYBRID PQ: X25519+ML-KEM-768  |  P2P + I2P BLIND RELAY  |  ZERO SERVERS</text>
+</svg>
