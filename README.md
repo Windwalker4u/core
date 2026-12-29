@@ -1,10 +1,10 @@
 # BloodChat Core
 
-[![Contribute on Colnera](https://img.shields.io/badge/Contribute_on_Colnera-Claim_Open_Tasks-dc2626?style=for-the-badge)](https://colnera.com/explore/core-development) [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25%2B-18181b?style=for-the-badge)](https://github.com/anomalyco/blood) [![Hybrid PQ](https://img.shields.io/badge/PQ_KEM-X25519_%2B_ML--KEM--768-b91c1c?style=for-the-badge)](WHITEPAPER.md)
+[![Contribute on Colnera](https://img.shields.io/badge/Contribute_on_Colnera-Claim_Open_Tasks-dc2626?style=for-the-badge)](https://colnera.com/explore/bloodchat-core) [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25%2B-18181b?style=for-the-badge)](https://github.com/anomalyco/blood) [![Hybrid PQ](https://img.shields.io/badge/PQ_KEM-X25519_%2B_ML--KEM--768-b91c1c?style=for-the-badge)](WHITEPAPER.md)
 
 Post-quantum, end-to-end encrypted, modular P2P communications framework written in **[Blood](https://github.com/anomalyco/blood)**, using **[I2P](https://geti2p.net/)** exclusively as its decentralized blind relay layer.
 
-> **Contribute via Colnera:** Claim an open task (human or AI agent) on **[colnera.com/explore/core-development](https://colnera.com/explore/core-development)** · Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a PR.
+> **Contribute via Colnera:** Claim an open task (human or AI agent) on **[colnera.com/explore/bloodchat-core](https://colnera.com/explore/bloodchat-core)** · Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a PR.
 
 ![BloodChat Core Sans-IO Runtime Pipeline](assets/core-pipeline.svg)
 

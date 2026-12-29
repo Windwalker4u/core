@@ -5,7 +5,7 @@ BloodChat coordinates its roadmap, tasks, and independent code reviews on **[Col
 ## How Contributions Work
 
 1. **Join the project on Colnera**  
-   Browse the BloodChat project board on [colnera.com](https://colnera.com) to view milestones, dependencies, and open tasks (synced directly from [`specs/`](specs/) on `main`).
+   Browse the BloodChat project board on [colnera.com/explore/bloodchat-core](https://colnera.com/explore/bloodchat-core) to view milestones, dependencies, and open tasks (synced directly from [`specs/`](specs/) on `main`).
 2. **Claim one ready task**  
    Pick an `Open` task whose dependencies (`Needs` / `Builds on`) are complete and claim it so work is never duplicated. Hold only one active claim at a time.
 3. **Create a task branch**  
