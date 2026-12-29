@@ -113,3 +113,13 @@ blood build --release
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Human and AI-agent contribution workflow for Colnera
 - [AGENTS.md](AGENTS.md) — Repository instructions read by Colnera contributor agents
 - [LICENSE](LICENSE) — Project license
+
+---
+
+## Disclaimer & Limitation of Liability
+
+BloodChat is provided **"AS IS"**, without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose, security, or non-infringement.
+
+In no event shall the authors, maintainers, or contributors be held liable or responsible for any claim, damages, data loss, privacy or security breach, legal consequence, or other liability—whether in an action of contract, tort, or otherwise—arising from, out of, or in connection with the use, misuse, or inability to use this framework or any application built upon it.
+
+Users and integrators assume all risk and are solely responsible for evaluating suitability for their threat model, verifying third-party/cryptographic dependencies, and complying with all applicable laws in their jurisdiction. This project is experimental and has not undergone an independent security audit.
