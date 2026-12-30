@@ -1,7 +1,7 @@
 Package {
     name: "bloodchat.ext_dm"
     caps: []
-    test_caps: [.Random, .Net, .Scheduler]
+    test_caps: [.Random, .Net, .Scheduler, .Env]
     deps: [
         Dep { name: "bloodchat.core", allow_ffi: true }
         Dep { name: "bloodchat.crypto", allow_ffi: true }

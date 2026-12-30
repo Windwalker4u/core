@@ -357,6 +357,7 @@ priv fn read_all_live(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { st
 
 test "direct messaging falls back to a live local loopback SAMv3.3 router over real TCP/UDP sockets" {
     provide {
+        std.sys.Env.Snapshot,
         std.sys.Net.Live,
         std.tasks.PoolTasks,
         std.sys.Random.Live,
@@ -588,8 +589,27 @@ test "DmSession.send_message closes opened stream on send failure and cleans up 
     }
 }
 
+priv fn parse_port_env(name: str, default_port: u16) -> (u16, bool) needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .None => (default_port, false)
+        .Some(raw) => {
+            if raw.is_empty() { return (default_port, false) }
+            let val: u64 = 0
+            let bs = std.bytes.of_str(raw)
+            for i in 0..bs.len() {
+                let b = bs[i]
+                if b < '0' || b > '9' { return (default_port, true) }
+                val = val * 10 + (b - '0').to_u64()
+                if val > 65535 { return (default_port, true) }
+            }
+            if val == 0 { (default_port, true) } else { (val.to_u16(), true) }
+        }
+    }
+}
+
 test "live local i2pd two-peer direct-then-relay fallback when SAM is listening on 127.0.0.1:17656" {
     provide {
+        std.sys.Env.Snapshot,
         std.sys.Net.Live,
         std.tasks.PoolTasks,
         std.sys.Random.Live,
@@ -598,16 +618,23 @@ test "live local i2pd two-peer direct-then-relay fallback when SAM is listening 
         bloodchat.crypto.Crypto.Hybrid,
         bloodchat.core.MemStore,
     } {
-        let probe_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 17656 }
+        let (tcp_port, port_set) = parse_port_env("BLOODCHAT_I2P_SAM_PORT", 17656)
+        let (udp_port, _) = parse_port_env("BLOODCHAT_I2P_SAM_UDP_PORT", 17655)
+        let require_router = port_set || match std.sys.Env.var("BLOODCHAT_LIVE_I2P") {
+            .Some(v) => v == "1" || v == "true"
+            .None => false
+        }
+
+        let probe_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: tcp_port }
         let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0, nsec: 200000000 })
         match try std.sys.Net.connect(probe_addr, timeout) {
             .Err(_) => {
-                // No live local i2pd listening on 127.0.0.1:17656 in this environment.
-                assert true
+                // Fail loudly when the caller explicitly requested live i2pd verification.
+                assert !require_router
             }
             .Ok(fd) => {
                 std.sys.Net.close_quiet(move fd)
-                let endpoint = bloodchat.i2p_relay.SamEndpoint.loopback_v4(17656, 17655)
+                let endpoint = bloodchat.i2p_relay.SamEndpoint.loopback_v4(tcp_port, udp_port)
                 let zero_hop: Vec<bloodchat.i2p_relay.SamKv> = [
                     bloodchat.i2p_relay.SamKv { key: "inbound.length", value: "0" },
                     bloodchat.i2p_relay.SamKv { key: "outbound.length", value: "0" },
@@ -658,114 +685,103 @@ test "live local i2pd two-peer direct-then-relay fallback when SAM is listening 
                     bloodchat.i2p_relay.SamKv { key: bob.peer_addr.as_str(), value: alice_id.public.relay_dest_pub.clone() },
                 ]
 
+                // Keep ONE persistent SAM session per peer for the entire test so neither
+                // destination is torn down and immediately recreated (avoiding DUPLICATED_DEST
+                // and stale LeaseSet waits on live i2pd routers).
+                let alice_sam = bloodchat.i2p_relay.SamSession.connect_with_options(
+                    endpoint,
+                    "bc-live-alice",
+                    alice_priv_dest,
+                    zero_hop,
+                )?
+                defer bloodchat.i2p_relay.SamSession.close(move alice_sam)
+
+                let bob_sam = bloodchat.i2p_relay.SamSession.connect_with_options(
+                    endpoint,
+                    "bc-live-bob",
+                    bob_priv_dest,
+                    zero_hop,
+                )?
+                defer bloodchat.i2p_relay.SamSession.close(move bob_sam)
+
                 // Direction 1: Direct succeeds, then direct is blocked -> Alice relays to Bob through live i2pd.
-                {
-                    let bob_sam = bloodchat.i2p_relay.SamSession.connect_with_options(
+                provide {
+                    PipeDirect(direct_pipe),
+                    bloodchat.i2p_relay.SamRelayBackendForSession(
                         endpoint,
-                        "bc-live-bob-rx",
-                        bob_priv_dest,
-                        zero_hop,
-                    )?
-                    defer bloodchat.i2p_relay.SamSession.close(move bob_sam)
+                        alice_sam.stream_sub_id,
+                        known_dests.clone(),
+                    ),
+                    bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),
+                } {
+                    let _ = alice.send_message("alice->bob direct")?
+                    let direct_wire = direct_pipe.with_mutex(|mut s: PipeState| { s.direct_packets[0].clone() })
+                    assert std.bytes.eq(bob.open_message(direct_wire)?.body, "alice->bob direct")
 
-                    provide {
-                        PipeDirect(direct_pipe),
-                        bloodchat.i2p_relay.SamRelayBackendWithOptions(
-                            endpoint,
-                            "bc-live-alice-tx",
-                            alice_priv_dest.clone(),
-                            zero_hop.clone(),
-                            known_dests.clone(),
-                        ),
-                        bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),
-                    } {
-                        let _ = alice.send_message("alice->bob direct")?
-                        let direct_wire = direct_pipe.with_mutex(|mut s: PipeState| { s.direct_packets[0].clone() })
-                        assert std.bytes.eq(bob.open_message(direct_wire)?.body, "alice->bob direct")
+                    direct_pipe.with_mutex(|mut s: PipeState| { s.direct_blocked = true })
 
-                        direct_pipe.with_mutex(|mut s: PipeState| { s.direct_blocked = true })
-
-                        let ready1 = std.sync.WaitFlag.new()
-                        defer std.sync.WaitFlag.close(move ready1)
-
-                        let bob_sub_id = bob_sam.stream_sub_id.clone()
-                        scope {
-                            let accept_bob = fork {
-                                ready1.notify_all()
-                                let incoming = bloodchat.i2p_relay.accept_stream_on(endpoint, bob_sub_id)?
-                                defer bloodchat.i2p_relay.SamStream.close(move incoming)
-                                let buf = std.bytes.Bytes.new()
-                                loop {
-                                    let n = incoming.recv_upto(mut buf, 4096)?
-                                    if n == 0 { break }
-                                }
-                                let bytes = buf.into_vec()
-                                bob_received.with_mutex(|mut dst: Vec<u8>| { dst = bytes })
+                    // Register Bob's STREAM ACCEPT and wait for `STREAM STATUS RESULT=OK` BEFORE Alice dials!
+                    let pending_bob = bloodchat.i2p_relay.prepare_accept_stream(endpoint, bob_sam.stream_sub_id)?
+                    let bob_accept_fd = bloodchat.i2p_relay.SamAcceptPending.into_raw_fd(move pending_bob)
+                    scope {
+                        let accept_bob = fork {
+                            let incoming = bloodchat.i2p_relay.finish_accept_stream_raw(bob_accept_fd)?
+                            defer bloodchat.i2p_relay.SamStream.close(move incoming)
+                            let buf = std.bytes.Bytes.new()
+                            loop {
+                                let n = incoming.recv_upto(mut buf, 4096)?
+                                if n == 0 { break }
                             }
-                            let _ = ready1.wait_timeout(5000000000)
-                            let sent_ok: Option<bool> = try {
-                                let _ = alice.send_message("alice->bob via live i2pd")?
-                                true
-                            }
-                            if sent_ok is .Some(_) {
-                                let _ = std.tasks.Task.join(move accept_bob)?
-                            } else {
-                                std.tasks.Task.cancel(move accept_bob)
-                                assert false
-                            }
+                            let bytes = buf.into_vec()
+                            bob_received.with_mutex(|mut dst: Vec<u8>| { dst = bytes })
+                        }
+                        let sent_ok: Option<bool> = try {
+                            let _ = alice.send_message("alice->bob via live i2pd")?
+                            true
+                        }
+                        if sent_ok is .Some(_) {
+                            let _ = std.tasks.Task.join(move accept_bob)?
+                        } else {
+                            std.tasks.Task.cancel(move accept_bob)
+                            assert false
                         }
                     }
                 }
 
                 // Direction 2: Bob relays reply to Alice through live i2pd while direct remains blocked.
-                {
-                    let alice_sam = bloodchat.i2p_relay.SamSession.connect_with_options(
+                provide {
+                    PipeDirect(direct_pipe),
+                    bloodchat.i2p_relay.SamRelayBackendForSession(
                         endpoint,
-                        "bc-live-alice-rx",
-                        alice_priv_dest,
-                        zero_hop,
-                    )?
-                    defer bloodchat.i2p_relay.SamSession.close(move alice_sam)
-
-                    provide {
-                        PipeDirect(direct_pipe),
-                        bloodchat.i2p_relay.SamRelayBackendWithOptions(
-                            endpoint,
-                            "bc-live-bob-tx",
-                            bob_priv_dest,
-                            zero_hop,
-                            known_dests,
-                        ),
-                        bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),
-                    } {
-                        let ready2 = std.sync.WaitFlag.new()
-                        defer std.sync.WaitFlag.close(move ready2)
-
-                        let alice_sub_id = alice_sam.stream_sub_id.clone()
-                        scope {
-                            let accept_alice = fork {
-                                ready2.notify_all()
-                                let incoming = bloodchat.i2p_relay.accept_stream_on(endpoint, alice_sub_id)?
-                                defer bloodchat.i2p_relay.SamStream.close(move incoming)
-                                let buf = std.bytes.Bytes.new()
-                                loop {
-                                    let n = incoming.recv_upto(mut buf, 4096)?
-                                    if n == 0 { break }
-                                }
-                                let bytes = buf.into_vec()
-                                alice_received.with_mutex(|mut dst: Vec<u8>| { dst = bytes })
+                        bob_sam.stream_sub_id,
+                        known_dests,
+                    ),
+                    bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),
+                } {
+                    // Register Alice's STREAM ACCEPT and wait for `STREAM STATUS RESULT=OK` BEFORE Bob dials!
+                    let pending_alice = bloodchat.i2p_relay.prepare_accept_stream(endpoint, alice_sam.stream_sub_id)?
+                    let alice_accept_fd = bloodchat.i2p_relay.SamAcceptPending.into_raw_fd(move pending_alice)
+                    scope {
+                        let accept_alice = fork {
+                            let incoming = bloodchat.i2p_relay.finish_accept_stream_raw(alice_accept_fd)?
+                            defer bloodchat.i2p_relay.SamStream.close(move incoming)
+                            let buf = std.bytes.Bytes.new()
+                            loop {
+                                let n = incoming.recv_upto(mut buf, 4096)?
+                                if n == 0 { break }
                             }
-                            let _ = ready2.wait_timeout(5000000000)
-                            let sent_ok: Option<bool> = try {
-                                let _ = bob.send_message("bob->alice via live i2pd")?
-                                true
-                            }
-                            if sent_ok is .Some(_) {
-                                let _ = std.tasks.Task.join(move accept_alice)?
-                            } else {
-                                std.tasks.Task.cancel(move accept_alice)
-                                assert false
-                            }
+                            let bytes = buf.into_vec()
+                            alice_received.with_mutex(|mut dst: Vec<u8>| { dst = bytes })
+                        }
+                        let sent_ok: Option<bool> = try {
+                            let _ = bob.send_message("bob->alice via live i2pd")?
+                            true
+                        }
+                        if sent_ok is .Some(_) {
+                            let _ = std.tasks.Task.join(move accept_alice)?
+                        } else {
+                            std.tasks.Task.cancel(move accept_alice)
+                            assert false
                         }
                     }
                 }
