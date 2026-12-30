@@ -1095,3 +1095,30 @@ impl bloodchat.core.Extension for RoomExtension {
         ext.last_tick_ns = now_ns
     }
 }
+
+/// Creates a signed private room invite directly from a `bloodchat.ext_identity.IdentityRecord`
+/// using its Ed25519 signing key and `.b32.i2p` relay address.
+pub fn create_invite_from_identity(
+    room_id: str,
+    identity: bloodchat.ext_identity.IdentityRecord,
+    epoch: u32,
+    expires_at_ns: u64,
+) -> RoomInvite needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let .Some(peer) = identity.public.relay_addr else { fail .InvalidInvite }
+    let sk = identity.ed25519_key() catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move sk)
+    create_invite(room_id, peer, sk, epoch, expires_at_ns)?
+}
+
+/// Creates a signed, content-addressed `RoomEvent` using a `bloodchat.ext_identity.IdentityRecord`.
+pub fn create_room_event_from_identity(
+    room_id: str,
+    identity: bloodchat.ext_identity.IdentityRecord,
+    sealed: SealedGroupMessage,
+    parents: Vec<[u8; 32]>,
+    lamport_ts: u64,
+) -> RoomEvent needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let sk = identity.ed25519_key() catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move sk)
+    create_room_event(room_id, sk, sealed, parents, lamport_ts)?
+}

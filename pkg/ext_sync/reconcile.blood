@@ -384,3 +384,63 @@ pub fn decode_reconcile_digest(raw: [u8]) -> ReconcileDigest fails { ReconcileEr
         local_count,
     }
 }
+
+/// Verifies an Ed25519-signed `SyncEvent` against `author_pub` and inserts its wire encoding
+/// into this `ReconcileSet` keyed by its BLAKE2s content digest.
+pub fn ReconcileSet.insert_signed_sync_event(
+    mut set: ReconcileSet,
+    ev: SyncEvent,
+    author_pub: bloodchat.ext_identity.PublicIdentity,
+) -> bool needs { bloodchat.crypto.Crypto } fails { SyncError } {
+    if !verify_event(ev, author_pub) { fail .InvalidSignature }
+    let wire = encode_event(ev)
+    let id = bloodchat.crypto.Crypto.blake2s(wire)
+    set.insert(EncryptedRecord { id, ciphertext: wire })
+}
+
+/// Persists all records in `set` into `EncryptedSqliteDb` under `prefix` (encrypted at rest).
+pub fn ReconcileSet.persist_to_db(
+    set: ReconcileSet,
+    mut db: EncryptedSqliteDb,
+    prefix: str,
+) needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    let idx_buf = std.bytes.Bytes.new()
+    idx_buf.push_u32_be(set.records.len().to_u32())
+    for i in 0..set.records.len() {
+        let rec = set.records[i]
+        idx_buf.push_bytes(rec.id)
+        db.put("${prefix}/rec/${id_key(rec.id)}", rec.ciphertext)?
+    }
+    db.put("${prefix}/index", idx_buf.into_vec())?
+}
+
+/// Reloads a previously persisted `ReconcileSet` from `EncryptedSqliteDb` under `prefix`.
+pub fn ReconcileSet.load_from_db(
+    mut db: EncryptedSqliteDb,
+    prefix: str,
+) -> ReconcileSet needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    let set = ReconcileSet.new()
+    let raw_idx = db.get("${prefix}/index") catch {
+        std.NotFound {} => return set
+        e => fail e
+    }
+    if raw_idx.len() < 4 { fail .StoreCorrupt }
+    let count = ((raw_idx[0].to_u32() << 24)
+        | (raw_idx[1].to_u32() << 16)
+        | (raw_idx[2].to_u32() << 8)
+        | raw_idx[3].to_u32()).to_u64()
+    if 4 + count * 32 != raw_idx.len() { fail .StoreCorrupt }
+    let i: u64 = 0
+    while i < count {
+        let off = 4 + i * 32
+        let id = [0u8; 32]
+        for j in 0..32 { id[j] = raw_idx[off + j] }
+        let ct = db.get("${prefix}/rec/${id_key(id)}") catch {
+            std.NotFound {} => fail .StoreCorrupt
+            e => fail e
+        }
+        let _ = set.insert(EncryptedRecord { id, ciphertext: ct })
+        i += 1
+    }
+    set
+}

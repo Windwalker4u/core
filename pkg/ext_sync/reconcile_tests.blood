@@ -70,3 +70,60 @@ test "reconcile digest decoder fuzzing with std.Tape never panics" (seed: u64, m
     let res = try decode_reconcile_digest(buf.view_of())
     assert res is .Ok(_) || res is .Err(_)
 }
+
+test "reconciliation integrates with signed SyncEvents and persists across EncryptedSqliteDb reopen" {
+    let db_path = "/tmp/bloodchat-ext-sync-reconcile-db.sqlite"
+    let key = [0x77u8; 32]
+    provide {
+        std.sys.SystemFs,
+        std.sys.Random.Live,
+        DummyKemBackend,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let _ = try std.sys.Fs.remove(db_path)
+
+        let alice = bloodchat.ext_identity.IdentityRecord.generate(false, "", [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice)
+        let bob = bloodchat.ext_identity.IdentityRecord.generate(false, "", [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move bob)
+
+        let ev1 = sign_event(alice, 1, std.bytes.of_str("signed-1"))?
+        let ev2 = sign_event(alice, 2, std.bytes.of_str("signed-2"))?
+        let forged = SyncEvent {
+            author: alice.public.node_id,
+            seq: 3,
+            payload: std.bytes.of_str("forged"),
+            signature: ev2.signature,
+        }
+
+        let remote = ReconcileSet.new()
+        assert remote.insert_signed_sync_event(ev1, alice.public)?
+        assert remote.insert_signed_sync_event(ev2, alice.public)?
+        assert (try remote.insert_signed_sync_event(forged, alice.public)) is .Err(.InvalidSignature)
+
+        // Reconcile into local set and persist in EncryptedSqliteDb
+        {
+            let k1 = key
+            let db1 = EncryptedSqliteDb.open(db_path, mut k1)?
+            defer EncryptedSqliteDb.close(move db1)
+            let local = ReconcileSet.load_from_db(mut db1, "room/r1")?
+            assert local.len() == 0
+            let stats = reconcile_pull(mut local, remote)
+            assert stats.events_sent == 2 && stats.duplicate_events_sent == 0
+            local.persist_to_db(mut db1, "room/r1")?
+        }
+
+        // Reopen EncryptedSqliteDb and verify all reconciled signed SyncEvents survived encrypted storage
+        {
+            let k2 = key
+            let db2 = EncryptedSqliteDb.open(db_path, mut k2)?
+            defer EncryptedSqliteDb.close(move db2)
+            let reloaded = ReconcileSet.load_from_db(mut db2, "room/r1")?
+            assert reloaded.len() == 2
+            let decoded = decode_event(reloaded.records[0].ciphertext)?
+            assert verify_event(decoded, alice.public)
+        }
+
+        let _ = try std.sys.Fs.remove(db_path)
+    }
+}

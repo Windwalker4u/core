@@ -575,3 +575,35 @@ test "room payload, event, and invite URI decoders fuzzing with std.Tape never p
         assert r3 is .Ok(_) || r3 is .Err(_)
     }
 }
+
+priv layer DummyKemBackendRooms(): bloodchat.crypto.KemBackend {
+    fn generate(mut _pk: [u8], mut _sk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn encap(mut _ct: [u8], mut _ss: [u8], _pk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn decap(mut _ss: [u8], _ct: [u8], _sk: [u8]) -> i32 { -1 }
+}
+
+test "ext-rooms creates invites and signed DAG events directly from ext-identity IdentityRecord" {
+    provide {
+        std.sys.Random.Live,
+        DummyKemBackendRooms,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let valid_pub_b64 = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="
+        let alice = bloodchat.ext_identity.IdentityRecord.generate(false, valid_pub_b64, [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice)
+
+        let inv = create_invite_from_identity("id-room", alice, 1, 9000000000)?
+        let uri = format_invite_uri(inv)?
+        let parsed = parse_invite_uri(uri)?
+        verify_invite(parsed, 1000000000)?
+        assert std.bytes.eq(parsed.inviter_pub, alice.public.ed25519_pub)
+
+        let sec = make_seed(77)
+        let gc = GroupCipher.init("id-room", alice.public.ed25519_pub, 1, mut sec, [alice.public.ed25519_pub])?
+        defer GroupCipher.wipe(move gc)
+        let sealed = gc.seal(encode_payload(.ChatText { text: "from identity" })?)?
+        let ev = create_room_event_from_identity("id-room", alice, sealed, [], 1)?
+        verify_room_event(ev)?
+        assert std.bytes.eq(ev.author_pub, alice.public.ed25519_pub)
+    }
+}
