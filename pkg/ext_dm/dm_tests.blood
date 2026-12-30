@@ -92,7 +92,9 @@ priv layer LoopbackSamRouterNet(st: std.sync.Shared<std.sync.Mutex<LoopbackSamRo
                     "DEST REPLY PUB=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg== PRIV=UFJJVjI=\n"
                 }
             } else if text.starts_with("SESSION CREATE STYLE=PRIMARY") {
-                "SESSION STATUS RESULT=OK DESTINATION=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n"
+                "SESSION STATUS RESULT=OK DESTINATION=PRIVATE_SECRET==\n"
+            } else if text.starts_with("NAMING LOOKUP") {
+                "NAMING REPLY RESULT=OK NAME=ME VALUE=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n"
             } else if text.starts_with("SESSION ADD") {
                 "SESSION STATUS RESULT=OK\n"
             } else if text.starts_with("STREAM CONNECT") {
@@ -249,10 +251,57 @@ test "restored identities complete Hybrid PQNoise_XX handshake and exchange bidi
         assert m4.seq == 2
         assert std.bytes.eq(m4.body, "bob->alice via i2p")
 
-        // 6. Replay and tamper rejection.
+        // 6. Replay, sliding-window out-of-order, nonce uniqueness, sender/recipient, and auth-before-replay checks.
         assert (try bob.open_message(direct_a2b)) is .Err(.ReplayDetected)
         assert (try alice.open_message(relay_b2a)) is .Err(.ReplayDetected)
 
+        // Two sealed messages must have distinct nonces.
+        let w3 = alice.seal_message("third")?
+        let w4 = alice.seal_message("fourth")?
+        let e3 = decode_envelope(w3)?
+        let e4 = decode_envelope(w4)?
+        assert !std.bytes.eq(e3.nonce, e4.nonce)
+
+        // Tampered high-seq packet fails AuthFailed and MUST NOT advance replay state!
+        let forged_high = encode_envelope(DmEnvelope {
+            version: DM_ENVELOPE_VERSION,
+            sender: alice.local_node,
+            recipient: bob.local_node,
+            seq: 999,
+            nonce: e4.nonce,
+            ciphertext: e4.ciphertext.clone(),
+        })?
+        assert (try bob.open_message(forged_high)) is .Err(.AuthFailed)
+        assert bob.highest_rx_seq == 2
+
+        // Out-of-order delivery within sliding window: w4 arrives before w3, both succeed, then duplicates fail.
+        assert std.bytes.eq(bob.open_message(w4)?.body, "fourth")
+        assert std.bytes.eq(bob.open_message(w3)?.body, "third")
+        assert (try bob.open_message(w3)) is .Err(.ReplayDetected)
+        assert (try bob.open_message(w4)) is .Err(.ReplayDetected)
+
+        // Wrong sender and wrong recipient are rejected explicitly.
+        let wrong_sender = encode_envelope(DmEnvelope {
+            version: DM_ENVELOPE_VERSION,
+            sender: bob.local_node,
+            recipient: bob.local_node,
+            seq: 5,
+            nonce: e4.nonce,
+            ciphertext: e4.ciphertext.clone(),
+        })?
+        assert (try bob.open_message(wrong_sender)) is .Err(.WrongSender)
+
+        let wrong_recip = encode_envelope(DmEnvelope {
+            version: DM_ENVELOPE_VERSION,
+            sender: alice.local_node,
+            recipient: alice.local_node,
+            seq: 5,
+            nonce: e4.nonce,
+            ciphertext: e4.ciphertext.clone(),
+        })?
+        assert (try bob.open_message(wrong_recip)) is .Err(.WrongRecipient)
+
+        // Tampering with ciphertext must fail AEAD authentication.
         let wire_tamper = alice.seal_message("secret")?
         let last = wire_tamper.len() - 1
         wire_tamper[last] = wire_tamper[last] ^ 1u8
@@ -364,13 +413,15 @@ test "direct messaging falls back to a live local loopback SAMv3.3 router over r
                 let _ = read_line_live(c2)?
                 std.sys.Net.send(c2, "DEST REPLY PUB=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg== PRIV=UFJJVjI=\n")?
 
-                // Connection 3: PRIMARY + STREAM + DATAGRAM control session
+                // Connection 3: PRIMARY + NAMING LOOKUP ME + STREAM + DATAGRAM control session
                 let ctrl = std.sys.Net.accept(lfd)?
                 defer std.sys.Net.close_quiet(move ctrl)
                 let _ = read_line_live(ctrl)?
                 std.sys.Net.send(ctrl, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
                 let _ = read_line_live(ctrl)?
-                std.sys.Net.send(ctrl, "SESSION STATUS RESULT=OK DESTINATION=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n")?
+                std.sys.Net.send(ctrl, "SESSION STATUS RESULT=OK DESTINATION=PRIVATE_SECRET==\n")?
+                let _ = read_line_live(ctrl)?
+                std.sys.Net.send(ctrl, "NAMING REPLY RESULT=OK NAME=ME VALUE=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n")?
                 let _ = read_line_live(ctrl)?
                 std.sys.Net.send(ctrl, "SESSION STATUS RESULT=OK\n")?
                 let _ = read_line_live(ctrl)?

@@ -3,6 +3,8 @@ namespace bloodchat.ext_dm;
 pub const PROTOCOL_ID: str = "bc/dm/1";
 pub const DM_ENVELOPE_VERSION: u8 = 1;
 pub const MAX_DM_PAYLOAD_LEN: u64 = 65536;
+pub const MAX_INBOX_FRAMES: u64 = 1024;
+pub const REPLAY_WINDOW_SIZE: u64 = 64;
 
 @derive(Copy, std.Eq)
 pub enum DmError {
@@ -43,6 +45,7 @@ pub linear struct DmSession {
     priv keys: bloodchat.core.SessionKeys,
     pub next_tx_seq: u64,
     pub highest_rx_seq: u64,
+    pub rx_window: u64,
     pub has_rx: bool,
 }
 
@@ -62,6 +65,7 @@ pub fn DmSession.from_session_keys(
         keys,
         next_tx_seq: 1,
         highest_rx_seq: 0,
+        rx_window: 0,
         has_rx: false,
     }
 }
@@ -178,6 +182,7 @@ pub fn DmSession.wipe(move sess: DmSession) {
         keys,
         next_tx_seq: _,
         highest_rx_seq: _,
+        rx_window: _,
         has_rx: _,
     } = sess
     bloodchat.core.SessionKeys.wipe(move keys)
@@ -288,7 +293,8 @@ pub fn DmSession.seal_message(
     })?
 }
 
-/// Authenticates, replay-checks, and decrypts an inbound wire `DmEnvelope` with `sess.rx_key`.
+/// Authenticates, sliding-window replay-checks, and decrypts an inbound wire `DmEnvelope`
+/// with `sess.keys.rx`. Replay state is updated ONLY after AEAD authentication succeeds.
 pub fn DmSession.open_message(
     mut sess: DmSession,
     wire: [u8],
@@ -296,15 +302,33 @@ pub fn DmSession.open_message(
     let env = decode_envelope(wire)?
     if !std.bytes.eq(env.sender.bytes, sess.peer_node.bytes) { fail .WrongSender }
     if !std.bytes.eq(env.recipient.bytes, sess.local_node.bytes) { fail .WrongRecipient }
-    if env.seq == 0 || (sess.has_rx && env.seq <= sess.highest_rx_seq) {
-        fail .ReplayDetected
+    if env.seq == 0 { fail .ReplayDetected }
+    if sess.has_rx && env.seq <= sess.highest_rx_seq {
+        let diff = sess.highest_rx_seq - env.seq
+        if diff >= REPLAY_WINDOW_SIZE { fail .ReplayDetected }
+        if ((sess.rx_window >> diff) & 1u64) != 0u64 { fail .ReplayDetected }
     }
     let aad = build_aad(sess.handshake_hash, env.sender, env.recipient, env.seq)
     let body = bloodchat.crypto.Crypto.aead_open(sess.keys.rx, env.nonce, aad, env.ciphertext) catch {
         _ => fail .AuthFailed
     }
-    sess.highest_rx_seq = env.seq
-    sess.has_rx = true
+    // Update sliding replay window ONLY after AEAD authentication succeeds.
+    if !sess.has_rx {
+        sess.highest_rx_seq = env.seq
+        sess.rx_window = 1u64
+        sess.has_rx = true
+    } else if env.seq > sess.highest_rx_seq {
+        let shift = env.seq - sess.highest_rx_seq
+        if shift >= REPLAY_WINDOW_SIZE {
+            sess.rx_window = 1u64
+        } else {
+            sess.rx_window = (sess.rx_window << shift) | 1u64
+        }
+        sess.highest_rx_seq = env.seq
+    } else {
+        let diff = sess.highest_rx_seq - env.seq
+        sess.rx_window = sess.rx_window | (1u64 << diff)
+    }
     DmMessage { sender: env.sender, seq: env.seq, body }
 }
 
@@ -350,6 +374,7 @@ impl bloodchat.core.Extension for DmExtension {
     fn on_stream_open(mut _ext: DmExtension, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId) {}
 
     fn on_stream_data(mut ext: DmExtension, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, data: [u8]) {
+        if ext.inbox_frames.len() >= MAX_INBOX_FRAMES { return }
         let frame: Vec<u8> = []
         for i in 0..data.len { frame.push(data[i]) }
         ext.inbox_frames.push(frame)

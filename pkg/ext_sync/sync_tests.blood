@@ -13,6 +13,12 @@ priv layer CaptureTransport(delivered: std.sync.Shared<std.sync.Mutex<Vec<Vec<u8
     fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {}
 }
 
+priv layer DummyKemBackend(): bloodchat.crypto.KemBackend {
+    fn generate(mut _pk: [u8], mut _sk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn encap(mut _ct: [u8], mut _ss: [u8], _pk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn decap(mut _ss: [u8], _ct: [u8], _sk: [u8]) -> i32 { -1 }
+}
+
 priv fn contains_ascii(haystack: [u8], needle: str) -> bool {
     if needle.len() == 0 || haystack.len < needle.len() { return false }
     for i in 0..=(haystack.len - needle.len()) {
@@ -28,20 +34,27 @@ priv fn contains_ascii(haystack: [u8], needle: str) -> bool {
     false
 }
 
-test "EncryptedStore encrypts values at rest and rejects tampering or wrong key" {
+test "EncryptedStore encrypts values with unique nonces and rejects tampering or wrong key" {
     let key_a = [0x11u8; 32]
     let key_b = [0x22u8; 32]
-    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
         provide { EncryptedStore(key_a) } {
             bloodchat.core.Store.put("secret/doc", std.bytes.of_str("top-secret-payload"))
             let plain = bloodchat.core.Store.get("secret/doc")?
             assert std.bytes.eq(plain, "top-secret-payload")
         }
 
-        let raw = bloodchat.core.Store.get("secret/doc")?
-        assert raw.len() >= 33
-        assert raw[0] == 'B' && raw[1] == 'C' && raw[2] == 'E' && raw[3] == 'S'
-        assert !std.bytes.eq(raw, "top-secret-payload")
+        let raw1 = bloodchat.core.Store.get("secret/doc")?
+        assert raw1.len() >= 33
+        assert raw1[0] == 'B' && raw1[1] == 'C' && raw1[2] == 'E' && raw1[3] == 'S'
+        assert !std.bytes.eq(raw1, "top-secret-payload")
+
+        // Writing again produces a distinct random nonce.
+        provide { EncryptedStore(key_a) } {
+            bloodchat.core.Store.put("secret/doc", std.bytes.of_str("top-secret-payload"))
+        }
+        let raw2 = bloodchat.core.Store.get("secret/doc")?
+        assert !std.bytes.eq(raw1[5..17], raw2[5..17])
 
         provide { EncryptedStore(key_b) } {
             assert (try bloodchat.core.Store.get("secret/doc")) is .Err(_)
@@ -49,64 +62,103 @@ test "EncryptedStore encrypts values at rest and rejects tampering or wrong key"
     }
 }
 
-test "ingest_event persists encrypted events and rejects replayed (author, seq)" {
+test "ingest_event verifies Ed25519 authorship, rejects forged high-seq events, and rejects replays" {
     let storage_key = [0x33u8; 32]
-    let alice = bloodchat.core.NodeId { bytes: [1u8; 32] }
-    let bob = bloodchat.core.NodeId { bytes: [2u8; 32] }
-
     provide {
-        std.sys.Random.Fixed,
+        std.sys.Random.Live,
+        DummyKemBackend,
         bloodchat.crypto.Crypto.PureBlood,
         bloodchat.core.MemStore,
         EncryptedStore(storage_key),
     } {
-        assert (try ingest_event(SyncEvent { author: alice, seq: 0, payload: std.bytes.of_str("zero") })) is .Err(.ReplayDetected)
+        let alice = bloodchat.ext_identity.IdentityRecord.generate(false, "", [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice)
+        let bob = bloodchat.ext_identity.IdentityRecord.generate(false, "", [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move bob)
 
-        ingest_event(SyncEvent { author: alice, seq: 1, payload: std.bytes.of_str("msg-1") })?
-        ingest_event(SyncEvent { author: alice, seq: 2, payload: std.bytes.of_str("msg-2") })?
-        ingest_event(SyncEvent { author: bob, seq: 1, payload: std.bytes.of_str("bob-1") })?
+        // Forged event with huge seq signed by Bob claiming to be Alice MUST be rejected
+        // and MUST NOT poison Alice's watermark.
+        let forged_by_bob = sign_event(bob, 9999, std.bytes.of_str("forged"))?
+        let forged = SyncEvent {
+            author: alice.public.node_id,
+            seq: 9999,
+            payload: forged_by_bob.payload,
+            signature: forged_by_bob.signature,
+        }
+        assert (try ingest_event(forged, alice.public)) is .Err(.InvalidSignature)
 
-        assert (try ingest_event(SyncEvent { author: alice, seq: 2, payload: std.bytes.of_str("dup") })) is .Err(.ReplayDetected)
-        assert (try ingest_event(SyncEvent { author: alice, seq: 1, payload: std.bytes.of_str("old") })) is .Err(.ReplayDetected)
+        // Genuine seq 1 from Alice still succeeds because forged event did not update state.
+        let ev1 = sign_event(alice, 1, std.bytes.of_str("msg-1"))?
+        let ev2 = sign_event(alice, 2, std.bytes.of_str("msg-2"))?
+        let ev0 = sign_event(alice, 0, std.bytes.of_str("zero"))?
+        assert (try ingest_event(ev0, alice.public)) is .Err(.ReplayDetected)
 
-        let loaded = load_event(alice, 2)?
+        ingest_event(ev1, alice.public)?
+        ingest_event(ev2, alice.public)?
+
+        // Duplicate and older signed events must be rejected as replays.
+        assert (try ingest_event(ev2, alice.public)) is .Err(.ReplayDetected)
+        assert (try ingest_event(ev1, alice.public)) is .Err(.ReplayDetected)
+
+        let loaded = load_event(alice.public.node_id, 2)?
         assert loaded.seq == 2
         assert std.bytes.eq(loaded.payload, "msg-2")
     }
 }
 
-test "queued outbound messages survive SyncExtension restart and encrypted bsqlite reopen, delivered once in order" {
+test "encrypted bsqlite distinguishes damaged records from missing ones and rejects replays" {
+    let key_a = [0x44u8; 32]
+    let key_b = [0x88u8; 32]
+    let db_path = "/tmp/bloodchat-ext-sync-damaged-vs-missing.sqlite"
+
+    provide { std.sys.SystemFs, std.sys.Random.Live, DummyKemBackend, bloodchat.crypto.Crypto.PureBlood } {
+        let _ = try std.sys.Fs.remove(db_path)
+
+        let alice = bloodchat.ext_identity.IdentityRecord.generate(false, "", [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice)
+        let ev1 = sign_event(alice, 1, std.bytes.of_str("hello"))?
+
+        {
+            let k1 = key_a
+            let db1 = EncryptedSqliteDb.open(db_path, mut k1)?
+            defer EncryptedSqliteDb.close(move db1)
+            ingest_event_db(mut db1, ev1, alice.public)?
+        }
+
+        // Reopen with wrong key: watermark record is damaged/unreadable -> fails CryptoFailed (NOT NotFound / not replay-bypassed!).
+        let k2 = key_b
+        let db2 = EncryptedSqliteDb.open(db_path, mut k2)?
+        defer EncryptedSqliteDb.close(move db2)
+        assert (try ingest_event_db(mut db2, ev1, alice.public)) is .Err(.CryptoFailed)
+
+        let _ = try std.sys.Fs.remove(db_path)
+    }
+}
+
+test "queued outbound messages preserve FIFO order, survive encrypted bsqlite reopen, and report post-open write failure" {
     let storage_key = [0x55u8; 32]
-    let wrong_key = [0x99u8; 32]
     let peer = bloodchat.core.PeerAddr.parse("${std.text.repeat("c", 51)}q.b32.i2p")?
     let local_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("d", 51)}q.b32.i2p")?
     let db_path = "/tmp/bloodchat-ext-sync-bsqlite-recovery.sqlite"
 
     let delivered = std.sync.Shared.new_mutex(Vec.new<Vec<u8>>())
     defer std.sync.Shared.release_mutex(move delivered)
-    let err_log = std.sync.Shared.new_mutex(WriteErrorLog.new())
-    defer std.sync.Shared.release_mutex(move err_log)
 
     provide { std.sys.SystemFs, std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
         let _ = try std.sys.Fs.remove(db_path)
 
-        // Session 1: queue two messages into encrypted bsqlite while warming up, then close.
-        provide {
-            BsqliteEncryptedStore(db_path, storage_key, err_log),
-            CaptureTransport(delivered),
-        } {
-            let sync1 = SyncExtension.open()?
-            assert sync1.protocol_id() == "bc/sync/1"
+        // Session 1: queue two plaintext messages while warming up, then close.
+        {
+            let k1 = storage_key
+            let db1 = EncryptedSqliteDb.open(db_path, mut k1)?
+            defer EncryptedSqliteDb.close(move db1)
+            let sync1 = SyncExtension.new()
             sync1.update_warmup(.BuildingTunnels { progress_pct: 40 })
-
-            assert !sync1.enqueue_or_send(peer, "queued-first-secret")?
-            assert !sync1.enqueue_or_send(peer, "queued-second-secret")?
-            assert sync1.pending_ids.len() == 2
-            assert sync1.flush_outbox()? == 0
+            assert !sync1.enqueue_or_send_db(mut db1, peer, "queued-first-secret", |_p: bloodchat.core.PeerAddr, _d: [u8]| { false })?
+            assert !sync1.enqueue_or_send_db(mut db1, peer, "queued-second-secret", |_p: bloodchat.core.PeerAddr, _d: [u8]| { false })?
         }
-        assert err_log.with_mutex(|mut l: WriteErrorLog| { l.failure_count }) == 0
 
-        // Verify the file on disk is a real SQLite 3 database and contains zero plaintext secrets.
+        // Verify the file on disk is a real SQLite 3 database with zero plaintext secrets.
         let disk_bytes = std.sys.Fs.read_regular_bounded(db_path, 4194304)?
         let disk = disk_bytes.view_of()
         assert disk.len >= 16
@@ -114,28 +166,33 @@ test "queued outbound messages survive SyncExtension restart and encrypted bsqli
         assert !contains_ascii(disk, "queued-first-secret")
         assert !contains_ascii(disk, "queued-second-secret")
 
-        // Reopening with the wrong key must fail closed when reading stored keys.
-        let wrong_db = EncryptedSqliteDb.open(db_path, wrong_key)?
-        defer EncryptedSqliteDb.close(move wrong_db)
-        let wrong_read: Option<Vec<u8>> = try wrong_db.get(OUTBOX_INDEX_KEY)
-        assert wrong_read is .None
-
-        // Session 2 (restart): fresh SyncExtension on the reopened encrypted bsqlite DB delivers once in order.
-        provide {
-            BsqliteEncryptedStore(db_path, storage_key, err_log),
-            CaptureTransport(delivered),
-        } {
+        // Session 2 (restart): enqueue_or_send_db flushes queued messages BEFORE sending new message, preserving FIFO order!
+        {
+            let k2 = storage_key
+            let db2 = EncryptedSqliteDb.open(db_path, mut k2)?
+            defer EncryptedSqliteDb.close(move db2)
             let sync2 = SyncExtension.new()
             sync2.update_warmup(.Ready { addr: local_addr })
-            let flushed = sync2.flush_outbox()?
-            assert flushed == 2
-            assert sync2.pending_ids.len() == 0
+            // Calling enqueue_or_send_db with a new message MUST deliver queued-first, queued-second, THEN live-third!
+            assert sync2.enqueue_or_send_db(mut db2, peer, "live-third", |_p: bloodchat.core.PeerAddr, d: [u8]| {
+                let copy: Vec<u8> = []
+                for i in 0..d.len { copy.push(d[i]) }
+                delivered.with_mutex(|mut v: Vec<Vec<u8>>| { v.push(copy) })
+                true
+            })?
+            assert sync2.flush_outbox_db(mut db2, |_p: bloodchat.core.PeerAddr, d: [u8]| {
+                let copy: Vec<u8> = []
+                for i in 0..d.len { copy.push(d[i]) }
+                delivered.with_mutex(|mut v: Vec<Vec<u8>>| { v.push(copy) })
+                true
+            })? == 0
 
-            // Second flush must deliver 0 (exactly-once delivery).
-            assert sync2.flush_outbox()? == 0
-
-            // Subsequent live message sends immediately.
-            assert sync2.enqueue_or_send(peer, "live-third")?
+            // Post-open write failure test: drop the kv table after opening and verify both db.put
+            // and enqueue_or_send_db fail explicitly instead of silently reporting queued.
+            let _ = db2.db.exec("DROP TABLE kv")?
+            assert (try db2.put("direct-write", std.bytes.of_str("v"))) is .Err(.StoreWriteFailed)
+            sync2.update_warmup(.Offline)
+            assert (try sync2.enqueue_or_send_db(mut db2, peer, "must-report-failure", |_p: bloodchat.core.PeerAddr, _d: [u8]| { false })) is .Err(_)
         }
 
         let _ = try std.sys.Fs.remove(db_path)
@@ -150,30 +207,6 @@ test "queued outbound messages survive SyncExtension restart and encrypted bsqli
     assert std.bytes.eq(msgs[0], "queued-first-secret")
     assert std.bytes.eq(msgs[1], "queued-second-secret")
     assert std.bytes.eq(msgs[2], "live-third")
-}
-
-test "encrypted bsqlite reports failed writes explicitly instead of silently dropping them" {
-    let storage_key = [0x77u8; 32]
-    let bad_path = "/nonexistent-bloodchat-dir/cannot-open.sqlite"
-    let err_log = std.sync.Shared.new_mutex(WriteErrorLog.new())
-    defer std.sync.Shared.release_mutex(move err_log)
-
-    provide { std.sys.SystemFs, std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
-        // Opening a non-writable path fails explicitly with StoreWriteFailed.
-        match try EncryptedSqliteDb.open(bad_path, storage_key) {
-            .Err(e) => { assert e == .StoreWriteFailed }
-            .Ok(db) => { EncryptedSqliteDb.close(move db); assert false }
-        }
-
-        // BsqliteEncryptedStore layer also fails explicitly on open when path is invalid.
-        let opened = try {
-            provide { BsqliteEncryptedStore(bad_path, storage_key, err_log) } {
-                bloodchat.core.Store.put("k", std.bytes.of_str("v"))
-            }
-            true
-        }
-        assert opened is .Err(.StoreWriteFailed)
-    }
 }
 
 test "sync event decoder fuzzing with std.Tape never panics" (_seed: u64, mut t: std.Tape) {

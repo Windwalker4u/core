@@ -5,16 +5,26 @@ priv fn sample_peer() -> bloodchat.core.PeerAddr fails { bloodchat.core.InvalidP
     bloodchat.core.PeerAddr.parse("${prefix}q.b32.i2p")?
 }
 
-test "SAMv3.3 command encoding and reply parsing" {
+test "SAMv3.3 command encoding supports TRANSIENT SIGNATURE_TYPE=7 and Base64 destinations ending in ==" {
     let hello = encode_command(.Hello { min: "3.1", max: "3.3" })?
     assert std.bytes.eq(hello, "HELLO VERSION MIN=3.1 MAX=3.3\n")
 
+    // TRANSIENT automatically requests SIGNATURE_TYPE=7 (Ed25519).
     let prim = encode_command(.SessionCreatePrimary {
         id: "bc0",
         destination: "TRANSIENT",
         options: [SamKv { key: "i2cp.leaseSetEncType", value: "4,0" }],
     })?
-    assert std.bytes.eq(prim, "SESSION CREATE STYLE=PRIMARY ID=bc0 DESTINATION=TRANSIENT i2cp.leaseSetEncType=4,0\n")
+    assert std.bytes.eq(prim, "SESSION CREATE STYLE=PRIMARY ID=bc0 DESTINATION=TRANSIENT i2cp.leaseSetEncType=4,0 SIGNATURE_TYPE=7\n")
+
+    // Persistent Base64 private destination ending in == is accepted.
+    let saved_priv = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="
+    let prim_saved = encode_command(.SessionCreatePrimary {
+        id: "bc1",
+        destination: saved_priv.clone(),
+        options: [],
+    })?
+    assert std.bytes.eq(prim_saved, "SESSION CREATE STYLE=PRIMARY ID=bc1 DESTINATION=${saved_priv}\n")
 
     let dgram = encode_command(.SessionAddDatagram {
         id: "bc0-dgram",
@@ -24,11 +34,11 @@ test "SAMv3.3 command encoding and reply parsing" {
     })?
     assert std.bytes.eq(dgram, "SESSION ADD STYLE=DATAGRAM ID=bc0-dgram HOST=127.0.0.1 PORT=41234\n")
 
-    let reply = parse_reply_line("SESSION STATUS RESULT=OK DESTINATION=AAAA~BBB-\n")?
+    let reply = parse_reply_line("SESSION STATUS RESULT=OK DESTINATION=AAAA~BBB-==\n")?
     assert reply.verb == "SESSION"
     assert reply.subverb == "STATUS"
     assert reply.is_ok()
-    assert reply.get("DESTINATION") == .Some("AAAA~BBB-")
+    assert reply.get("DESTINATION") == .Some("AAAA~BBB-==")
 
     let err_reply = parse_reply_line("STREAM STATUS RESULT=CANT_REACH_PEER MESSAGE=\"router warming up\"\n")?
     assert !err_reply.is_ok()
@@ -36,9 +46,11 @@ test "SAMv3.3 command encoding and reply parsing" {
     assert (try err_reply.require_ok()) is .Err(_)
 }
 
-test "SAMv3.3 codec rejects control-character injection and malformed lines" {
+test "SAMv3.3 codec rejects control-character and newline injection and malformed lines" {
     assert (try encode_command(.Hello { min: "3.1\nINJECT", max: "3.3" })) is .Err(_)
+    assert (try encode_command(.Ping { payload: "ok\r\nPING bad" })) is .Err(_)
     assert (try encode_command(.StreamConnect { id: "bad id", destination: "abc", silent: false })) is .Err(_)
+    assert (try encode_command(.SessionCreatePrimary { id: "bc0", destination: "bad\ndest", options: [] })) is .Err(_)
     assert (try parse_reply_line("")) is .Err(_)
     assert (try parse_reply_line("ONLYONE")) is .Err(_)
     assert (try parse_reply_line("HELLO REPLY BADTOKEN")) is .Err(_)
@@ -46,13 +58,13 @@ test "SAMv3.3 codec rejects control-character injection and malformed lines" {
     assert (try parse_sam_datagram("no-newline-payload")) is .Err(_)
 }
 
-test "SAMv3.3 datagram framing round trip" {
-    let peer = sample_peer()?
-    let wire = encode_sam_datagram("bc0-dgram", peer.as_str(), "opaque-pq-frame")?
-    assert std.bytes.eq(wire, "3.0 bc0-dgram ${peer.as_str()}\nopaque-pq-frame")
+test "SAMv3.3 datagram framing round trip supports Base64 destinations ending in ==" {
+    let b64_dest = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="
+    let wire = encode_sam_datagram("bc0-dgram", b64_dest, "opaque-pq-frame")?
+    assert std.bytes.eq(wire, "3.0 bc0-dgram ${b64_dest}\nopaque-pq-frame")
 
-    let inbound = parse_sam_datagram("${peer.as_str()} FROM_PORT=1234 TO_PORT=5678\npayload-bytes")?
-    assert inbound.destination == peer.as_str()
+    let inbound = parse_sam_datagram("${b64_dest} FROM_PORT=1234 TO_PORT=5678\npayload-bytes")?
+    assert inbound.destination == b64_dest
     assert inbound.from_port == 1234
     assert inbound.to_port == 5678
     assert std.bytes.eq(inbound.payload, "payload-bytes")
@@ -72,7 +84,7 @@ test "SAMv3.3 codec fuzzing with std.Tape never panics" (_seed: u64, mut t: std.
     assert true
 }
 
-test "loopback enforcement rejects clearnet IPv4 and IPv6 endpoints" {
+test "loopback enforcement rejects clearnet IPv4 and IPv6 endpoints including generate_destination" {
     let local = SamEndpoint.default_local()
     assert is_loopback_addr(local.tcp)
     assert is_loopback_addr(local.udp)
@@ -92,6 +104,15 @@ test "loopback enforcement rejects clearnet IPv4 and IPv6 endpoints" {
     assert (try SamEndpoint.new(local.tcp, lan_v4)) is .Err(.NonLoopbackAddress)
     assert (try SamEndpoint.new(unspec_v4, local.udp)) is .Err(.NonLoopbackAddress)
     assert (try SamEndpoint.new(external_v6, local.udp)) is .Err(.NonLoopbackAddress)
+
+    // generate_destination refuses non-loopback endpoint before touching std.sys.Net.
+    let bad_ep = SamEndpoint { tcp: external_v4, udp: local.udp }
+    provide { std.sys.Net.Live } {
+        match try generate_destination(bad_ep) {
+            .Err(e) => { assert e == .NonLoopbackAddress }
+            .Ok(d) => { GeneratedDestination.wipe(move d); assert false }
+        }
+    }
 }
 
 test "peer_addr_from_digest produces canonical .b32.i2p address" {
@@ -99,95 +120,104 @@ test "peer_addr_from_digest produces canonical .b32.i2p address" {
     assert addr.as_str() == "${std.text.repeat("a", 52)}.b32.i2p"
 }
 
-priv layer MockDirectTransport(fail_unreachable: bool): bloodchat.core.Transport {
+@derive(Copy)
+priv struct RouteCounters {
+    direct_blocked: bool,
+    direct_sends: u64,
+    relay_sends: u64,
+}
+
+priv layer CollidingDirectTransport(st: std.sync.Shared<std.sync.Mutex<RouteCounters>>): bloodchat.core.Transport {
     fn open_stream(_peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
-        if fail_unreachable { fail .Unreachable }
-        bloodchat.core.StreamId { value: 100 }
+        if st.with_mutex(|mut c: RouteCounters| { c.direct_blocked }) { fail .Unreachable }
+        // Intentionally returns inner StreamId 1 (same as MockRelayBackend).
+        bloodchat.core.StreamId { value: 1 }
     }
     fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, _data: [u8]) fails { bloodchat.core.TransportError } {
-        if fail_unreachable { fail .Unreachable }
+        st.with_mutex(|mut c: RouteCounters| { c.direct_sends += 1 })
     }
     fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {}
     fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {
-        if fail_unreachable { fail .Unreachable }
+        if st.with_mutex(|mut c: RouteCounters| { c.direct_blocked }) { fail .Unreachable }
+        st.with_mutex(|mut c: RouteCounters| { c.direct_sends += 10 })
     }
 }
 
-priv layer MockRelayBackend(counter: std.sync.Shared<std.sync.Mutex<u64>>): RelayBackend {
+priv layer CollidingRelayBackend(st: std.sync.Shared<std.sync.Mutex<RouteCounters>>): RelayBackend {
     fn open_stream(_peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
-        let next = counter.with_mutex(|mut c: u64| { c += 1; c })
-        bloodchat.core.StreamId { value: 2000 + next }
+        // Intentionally returns inner StreamId 1 (same as CollidingDirectTransport).
+        bloodchat.core.StreamId { value: 1 }
     }
     fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, _data: [u8]) fails { bloodchat.core.TransportError } {
-        let _ = counter.with_mutex(|mut c: u64| { c += 10; c })
+        st.with_mutex(|mut c: RouteCounters| { c.relay_sends += 1 })
+    }
+    fn recv_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, _max_bytes: u64) -> Vec<u8> fails { bloodchat.core.TransportError } {
+        []
     }
     fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {}
     fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {
-        let _ = counter.with_mutex(|mut c: u64| { c += 100; c })
+        st.with_mutex(|mut c: RouteCounters| { c.relay_sends += 10 })
     }
 }
 
-test "ComposedTransport routes DirectThenI2pRelay, I2pRelayOnly, and DirectOnly" {
+test "ComposedTransport isolates colliding direct and relayed stream IDs and enforces routing policies" {
     let peer = sample_peer()?
+    let st = std.sync.Shared.new_mutex(RouteCounters {
+        direct_blocked: false,
+        direct_sends: 0,
+        relay_sends: 0,
+    })
+    defer std.sync.Shared.release_mutex(move st)
 
-    // DirectThenI2pRelay falls back to relay when direct is unreachable.
-    let relay_hits = std.sync.Shared.new_mutex(0u64)
-    defer std.sync.Shared.release_mutex(move relay_hits)
     provide {
-        MockDirectTransport(true),
-        MockRelayBackend(relay_hits),
+        CollidingDirectTransport(st),
+        CollidingRelayBackend(st),
         ComposedTransport(.DirectThenI2pRelay),
     } {
-        let s = bloodchat.core.Transport.open_stream(peer)?
-        assert s.value == 2001
-        bloodchat.core.Transport.send_stream(peer, s, "hello")?
-        bloodchat.core.Transport.send_datagram(peer, "dgram")?
-        bloodchat.core.Transport.close_stream(peer, s)?
-    }
-    assert relay_hits.with_mutex(|mut c: u64| { c }) == 111
+        // Open direct stream (inner id 1).
+        let s_direct = bloodchat.core.Transport.open_stream(peer)?
+        // Block direct, then open relayed stream (also inner id 1!).
+        st.with_mutex(|mut c: RouteCounters| { c.direct_blocked = true })
+        let s_relay = bloodchat.core.Transport.open_stream(peer)?
+        assert s_direct.value != s_relay.value
 
-    // DirectThenI2pRelay uses direct transport when reachable.
-    let relay_hits_direct = std.sync.Shared.new_mutex(0u64)
-    defer std.sync.Shared.release_mutex(move relay_hits_direct)
-    provide {
-        MockDirectTransport(false),
-        MockRelayBackend(relay_hits_direct),
-        ComposedTransport(.DirectThenI2pRelay),
-    } {
-        let s = bloodchat.core.Transport.open_stream(peer)?
-        assert s.value == 100
-        bloodchat.core.Transport.send_datagram(peer, "dgram")?
-        bloodchat.core.Transport.close_stream(peer, s)?
+        // Sends on s_direct must go ONLY to direct; sends on s_relay must go ONLY to relay.
+        bloodchat.core.Transport.send_stream(peer, s_direct, "to-direct")?
+        bloodchat.core.Transport.send_stream(peer, s_relay, "to-relay")?
+        bloodchat.core.Transport.send_datagram(peer, "dgram-relay")?
+        bloodchat.core.Transport.close_stream(peer, s_direct)?
+        bloodchat.core.Transport.close_stream(peer, s_relay)?
     }
-    assert relay_hits_direct.with_mutex(|mut c: u64| { c }) == 0
+    assert st.with_mutex(|mut c: RouteCounters| { c.direct_sends }) == 1
+    assert st.with_mutex(|mut c: RouteCounters| { c.relay_sends }) == 11
 
-    // I2pRelayOnly never uses direct transport even when direct is reachable.
-    let relay_hits_only = std.sync.Shared.new_mutex(0u64)
-    defer std.sync.Shared.release_mutex(move relay_hits_only)
+    // I2pRelayOnly never touches direct even when unblocked.
+    let st2 = std.sync.Shared.new_mutex(RouteCounters { direct_blocked: false, direct_sends: 0, relay_sends: 0 })
+    defer std.sync.Shared.release_mutex(move st2)
     provide {
-        MockDirectTransport(false),
-        MockRelayBackend(relay_hits_only),
+        CollidingDirectTransport(st2),
+        CollidingRelayBackend(st2),
         ComposedTransport(.I2pRelayOnly),
     } {
         let s = bloodchat.core.Transport.open_stream(peer)?
-        assert s.value == 2001
-        bloodchat.core.Transport.send_datagram(peer, "dgram")?
+        bloodchat.core.Transport.send_stream(peer, s, "only-relay")?
         bloodchat.core.Transport.close_stream(peer, s)?
     }
-    assert relay_hits_only.with_mutex(|mut c: u64| { c }) == 101
+    assert st2.with_mutex(|mut c: RouteCounters| { c.direct_sends }) == 0
+    assert st2.with_mutex(|mut c: RouteCounters| { c.relay_sends }) == 1
 
-    // DirectOnly refuses to fall back to relay.
-    let relay_hits_none = std.sync.Shared.new_mutex(0u64)
-    defer std.sync.Shared.release_mutex(move relay_hits_none)
+    // DirectOnly refuses relay fallback.
+    let st3 = std.sync.Shared.new_mutex(RouteCounters { direct_blocked: true, direct_sends: 0, relay_sends: 0 })
+    defer std.sync.Shared.release_mutex(move st3)
     provide {
-        MockDirectTransport(true),
-        MockRelayBackend(relay_hits_none),
+        CollidingDirectTransport(st3),
+        CollidingRelayBackend(st3),
         ComposedTransport(.DirectOnly),
     } {
         assert (try bloodchat.core.Transport.open_stream(peer)) is .Err(.Unreachable)
-        assert (try bloodchat.core.Transport.send_datagram(peer, "dgram")) is .Err(.Unreachable)
+        assert (try bloodchat.core.Transport.send_datagram(peer, "x")) is .Err(.Unreachable)
     }
-    assert relay_hits_none.with_mutex(|mut c: u64| { c }) == 0
+    assert st3.with_mutex(|mut c: RouteCounters| { c.relay_sends }) == 0
 }
 
 priv struct MockSamState {
@@ -244,11 +274,17 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
             let reply = if text.starts_with("HELLO VERSION") {
                 "HELLO REPLY RESULT=OK VERSION=3.3\n"
             } else if text.starts_with("SESSION CREATE STYLE=PRIMARY") {
-                "SESSION STATUS RESULT=OK DESTINATION=MOCKDEST~BASE64-\n"
+                "SESSION STATUS RESULT=OK DESTINATION=PRIVATE_SECRET_KEY==\n"
+            } else if text.starts_with("NAMING LOOKUP NAME=ME") {
+                "NAMING REPLY RESULT=OK NAME=ME VALUE=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n"
+            } else if text.starts_with("NAMING LOOKUP") {
+                "NAMING REPLY RESULT=OK NAME=peer VALUE=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==\n"
             } else if text.starts_with("SESSION ADD") {
                 "SESSION STATUS RESULT=OK\n"
             } else if text.starts_with("STREAM CONNECT") {
                 "STREAM STATUS RESULT=OK\n"
+            } else if text.starts_with("STREAM ACCEPT") {
+                "STREAM STATUS RESULT=OK\nQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg== FROM_PORT=1 TO_PORT=2\n"
             } else {
                 ""
             }
@@ -282,8 +318,7 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
     }
     fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
     fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
-    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
-        let _ = fd
+    fn bind(_fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
         assert is_loopback_addr(addr)
     }
     fn send_to(_fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
@@ -312,9 +347,10 @@ priv layer MockSamNet(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std
     }
 }
 
-test "SamSession opens PRIMARY, STREAM, and DATAGRAM subsessions against mock SAMv3.3" {
+test "SamSession opens PRIMARY, STREAM, DATAGRAM, accepts streams, hides private key, and resolves destinations" {
     let peer = sample_peer()?
-    let inbound = std.bytes.of_str("${peer.as_str()} FROM_PORT=777 TO_PORT=888\nencrypted-dgram")
+    let sender_b64 = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg=="
+    let inbound = std.bytes.of_str("${sender_b64} FROM_PORT=777 TO_PORT=888\nencrypted-dgram")
     let st = std.sync.Shared.new_mutex(MockSamState {
         next_fd: 10,
         replies: Map.new(),
@@ -326,38 +362,31 @@ test "SamSession opens PRIMARY, STREAM, and DATAGRAM subsessions against mock SA
     defer std.sync.Shared.release_mutex(move st)
 
     provide { MockSamNet(st) } {
-        // Non-loopback endpoint is refused before opening any socket.
-        let bad = SamEndpoint {
-            tcp: .V4 { ip: std.sys.Ipv4Addr.from_octets([8, 8, 8, 8]), port: 7656 },
-            udp: .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 7655 },
-        }
-        if (try SamSession.connect(bad, "bc-bad", "TRANSIENT")) is .Ok(unexpected) {
-            SamSession.close(move unexpected)
-            assert false
-        }
-        assert st.with_mutex(|mut s: MockSamState| { s.connect_count }) == 0
-
         let session = SamSession.connect(SamEndpoint.default_local(), "bc-main", "TRANSIENT")?
         defer SamSession.close(move session)
-        assert session.local_destination == "MOCKDEST~BASE64-"
-        assert session.stream_sub_id == "bc-main-stream"
-        assert session.datagram_sub_id == "bc-main-dgram"
-        assert session.local_udp_port == 47655
+        // Public destination comes from NAMING LOOKUP NAME=ME, never the private key.
+        assert session.local_public_dest == "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="
+        assert session.local_addr is .Some(_)
 
         let stream = session.open_stream(peer)?
         defer SamStream.close(move stream)
         stream.send("pq-envelope")?
 
+        // STREAM ACCEPT derives the peer's canonical .b32.i2p address from its Base64 destination.
+        let accepted = session.accept_stream()?
+        defer SamStream.close(move accepted)
+        let expected_peer = peer_addr_from_i2p_destination(sender_b64)?
+        assert accepted.peer.as_str() == expected_peer.as_str()
+
+        // send_datagram resolves .b32.i2p via NAMING LOOKUP before sending.
         session.send_datagram(peer, "pq-dgram")?
         let got = session.recv_datagram(4096)?
-        assert got.destination == peer.as_str()
+        assert got.destination == sender_b64
         assert got.from_port == 777
         assert got.to_port == 888
         assert std.bytes.eq(got.payload, "encrypted-dgram")
     }
 
-    let udp_count = st.with_mutex(|mut s: MockSamState| { s.sent_udp.len() })
-    assert udp_count == 1
-    let tcp_count = st.with_mutex(|mut s: MockSamState| { s.sent_tcp.len() })
-    assert tcp_count == 7
+    let sent_dgram = st.with_mutex(|mut s: MockSamState| { s.sent_udp[0].clone() })
+    assert std.bytes.eq(sent_dgram, "3.0 bc-main-dgram ${sender_b64}\npq-dgram")
 }

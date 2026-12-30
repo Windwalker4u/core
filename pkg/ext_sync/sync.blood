@@ -1,7 +1,7 @@
 namespace bloodchat.ext_sync;
 
 pub const PROTOCOL_ID: str = "bc/sync/1";
-pub const SYNC_EVENT_VERSION: u8 = 1;
+pub const SYNC_EVENT_VERSION: u8 = 2;
 pub const STORE_AAD_PREFIX: str = "bloodchat-sync-store-v1:";
 pub const BSQLITE_AAD_PREFIX: str = "bloodchat-bsqlite-v1:";
 pub const OUTBOX_INDEX_KEY: str = "sync/outbox/index";
@@ -9,6 +9,7 @@ pub const OUTBOX_INDEX_KEY: str = "sync/outbox/index";
 @derive(Copy, std.Eq)
 pub enum SyncError {
     InvalidEvent,
+    InvalidSignature,
     ReplayDetected,
     CryptoFailed,
     StoreCorrupt,
@@ -68,7 +69,6 @@ priv fn open_store_value(
     key: str,
     blob: [u8],
 ) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { SyncError } {
-    // 4 magic + 1 ver + 12 nonce + >=16 tag = 33 bytes
     if blob.len < 33 { fail .StoreCorrupt }
     if blob[0] != 'B' || blob[1] != 'C' || blob[2] != 'E' || blob[3] != 'S' || blob[4] != 1u8 {
         fail .StoreCorrupt
@@ -87,22 +87,67 @@ priv fn open_store_value(
     }
 }
 
-/// Linear handle to an encrypted `bsqlite` SQLite 3 database with explicit fallible writes.
+/// Linear handle to an encrypted `bsqlite` SQLite 3 database with explicit fallible reads/writes
+/// that distinguish missing keys (`std.NotFound`) from damaged/wrong-key records (`SyncError`).
 pub linear struct EncryptedSqliteDb {
     priv db: bsqlite.Database,
-    priv key: [u8; 32],
+    priv key: bloodchat.crypto.SecretKey,
 }
 
 pub fn EncryptedSqliteDb.open(
     path: str,
-    storage_key: [u8; 32],
+    mut storage_key: [u8; 32],
 ) -> EncryptedSqliteDb needs { std.sys.Fs } fails { SyncError } {
+    let key = bloodchat.crypto.SecretKey.take(mut storage_key)
+    errdefer bloodchat.crypto.SecretKey.wipe(move key)
     let db = bsqlite.Database.open_rw(path) catch { _ => fail .StoreWriteFailed }
     errdefer bsqlite.Database.close(move db)
     let _ = db.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v BLOB NOT NULL)") catch {
         _ => fail .StoreWriteFailed
     }
-    EncryptedSqliteDb { db, key: storage_key }
+    EncryptedSqliteDb { db, key }
+}
+
+priv fn seal_with_secret_key(
+    sk: bloodchat.crypto.SecretKey,
+    aad_prefix: str,
+    key: str,
+    value: [u8],
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { SyncError } {
+    let nonce_vec = bloodchat.crypto.Crypto.random_bytes(12) catch { _ => fail .CryptoFailed }
+    if nonce_vec.len() != 12 { fail .CryptoFailed }
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = nonce_vec[i] }
+
+    let aad = "${aad_prefix}${key}"
+    let sealed = bloodchat.crypto.Crypto.aead_seal(sk, nonce, aad, value) catch { _ => fail .CryptoFailed }
+
+    let blob = std.bytes.Bytes.new()
+    blob.push_str("BCES")
+    blob.push_byte(1u8)
+    blob.push_bytes(nonce)
+    blob.push_bytes(sealed)
+    blob.into_vec()
+}
+
+priv fn open_with_secret_key(
+    sk: bloodchat.crypto.SecretKey,
+    aad_prefix: str,
+    key: str,
+    blob: [u8],
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { SyncError } {
+    if blob.len < 33 { fail .StoreCorrupt }
+    if blob[0] != 'B' || blob[1] != 'C' || blob[2] != 'E' || blob[3] != 'S' || blob[4] != 1u8 {
+        fail .StoreCorrupt
+    }
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = blob[5 + i] }
+    let ciphertext = blob[17..blob.len]
+
+    let aad = "${aad_prefix}${key}"
+    bloodchat.crypto.Crypto.aead_open(sk, nonce, aad, ciphertext) catch {
+        _ => fail .CryptoFailed
+    }
 }
 
 pub fn EncryptedSqliteDb.put(
@@ -110,7 +155,7 @@ pub fn EncryptedSqliteDb.put(
     key: str,
     value: [u8],
 ) needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
-    let blob = seal_store_value(store.key, BSQLITE_AAD_PREFIX, key, value)?
+    let blob = seal_with_secret_key(store.key, BSQLITE_AAD_PREFIX, key, value)?
     let _ = store.db.exec_params(
         "INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)",
         [bsqlite.OwnedVal.Text(std.bytes.of_str(key)), bsqlite.OwnedVal.Blob(blob)],
@@ -127,7 +172,7 @@ pub fn EncryptedSqliteDb.get(
     ) catch { _ => fail .StoreCorrupt }
     let .Some(cell) = rows.cell(0, 0) else { fail std.NotFound {} }
     match cell {
-        .Blob(raw) => open_store_value(store.key, BSQLITE_AAD_PREFIX, key, raw)?
+        .Blob(raw) => open_with_secret_key(store.key, BSQLITE_AAD_PREFIX, key, raw)?
         _ => fail .StoreCorrupt
     }
 }
@@ -145,39 +190,50 @@ pub fn EncryptedSqliteDb.delete(
 
 pub fn EncryptedSqliteDb.close(move store: EncryptedSqliteDb) needs { std.sys.Fs } {
     let EncryptedSqliteDb { db, key } = store
-    let k = key
-    std.crypto.Wipe.wipe_in_place(mut k)
+    bloodchat.crypto.SecretKey.wipe(move key)
     bsqlite.Database.close(move db)
 }
 
-/// Shared write-error tracker passed to `BsqliteEncryptedStore` so callers can detect
-/// any write failure even through the infallible `bloodchat.core.Store.put` interface.
+/// Shared read/write error tracker passed to `BsqliteEncryptedStore` so callers can detect
+/// write failures and distinguish damaged/tampered records from missing keys.
 @derive(Copy)
 pub struct WriteErrorLog {
     pub last_error: Option<SyncError>,
     pub failure_count: u64,
+    pub last_read_error: Option<SyncError>,
+    pub read_failure_count: u64,
 }
 
 pub fn WriteErrorLog.new() -> WriteErrorLog {
-    WriteErrorLog { last_error: .None, failure_count: 0 }
+    WriteErrorLog {
+        last_error: .None,
+        failure_count: 0,
+        last_read_error: .None,
+        read_failure_count: 0,
+    }
+}
+
+priv fn open_probe_db(path: str, storage_key: [u8; 32]) -> EncryptedSqliteDb needs { std.sys.Fs } fails { SyncError } {
+    let k = storage_key
+    EncryptedSqliteDb.open(path, mut k)?
 }
 
 /// Persistent encrypted `bsqlite` SQLite 3 `service Store` layer.
 /// Stores all values encrypted with ChaCha20-Poly1305 + key-bound AAD inside SQLite 3,
-/// reports any write failure into `errors`, and survives closing and reopening.
+/// records both write failures and read/decryption corruption errors into `errors`,
+/// and survives closing and reopening.
 pub layer BsqliteEncryptedStore(
     path: str,
     storage_key: [u8; 32],
     errors: std.sync.Shared<std.sync.Mutex<WriteErrorLog>>,
 ): bloodchat.core.Store needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
-    let db: EncryptedSqliteDb = EncryptedSqliteDb.open(path, storage_key)?;
+    let db: EncryptedSqliteDb = open_probe_db(path, storage_key)?;
     defer EncryptedSqliteDb.close(move db);
 
     fn put(key: str, value: Vec<u8>) {
-        // Reopen per operation on the same SQLite path via `EncryptedSqliteDb` so the layer
-        // never needs `mut` capture of linear `db` while keeping `db` initialized & verified.
         let res = try {
-            let conn = EncryptedSqliteDb.open(path, storage_key)?
+            let k = storage_key
+            let conn = EncryptedSqliteDb.open(path, mut k)?
             defer EncryptedSqliteDb.close(move conn)
             conn.put(key, value)?
         }
@@ -190,17 +246,33 @@ pub layer BsqliteEncryptedStore(
     }
 
     fn get(key: str) -> Vec<u8> fails { std.NotFound } {
-        let conn = EncryptedSqliteDb.open(path, storage_key) catch { _ => fail std.NotFound {} }
+        let k = storage_key
+        let conn = EncryptedSqliteDb.open(path, mut k) catch {
+            e => {
+                errors.with_mutex(|mut log: WriteErrorLog| {
+                    log.last_read_error = .Some(e)
+                    log.read_failure_count += 1
+                })
+                fail std.NotFound {}
+            }
+        }
         defer EncryptedSqliteDb.close(move conn)
         conn.get(key) catch {
             std.NotFound {} => fail std.NotFound {}
-            SyncError.InvalidEvent | SyncError.ReplayDetected | SyncError.CryptoFailed | SyncError.StoreCorrupt | SyncError.StoreWriteFailed | SyncError.TransportFailed => fail std.NotFound {}
+            e => {
+                errors.with_mutex(|mut log: WriteErrorLog| {
+                    log.last_read_error = .Some(e)
+                    log.read_failure_count += 1
+                })
+                fail std.NotFound {}
+            }
         }
     }
 
     fn delete(key: str) -> bool {
         let res = try {
-            let conn = EncryptedSqliteDb.open(path, storage_key)?
+            let k = storage_key
+            let conn = EncryptedSqliteDb.open(path, mut k)?
             defer EncryptedSqliteDb.close(move conn)
             conn.delete(key)?
         }
@@ -217,10 +289,51 @@ pub layer BsqliteEncryptedStore(
     }
 }
 
+/// Signed, monotonic sync event authenticated with the author's Ed25519 identity key.
 pub struct SyncEvent {
     pub author: bloodchat.core.NodeId,
     pub seq: u64,
     pub payload: Vec<u8>,
+    pub signature: [u8; 64],
+}
+
+priv fn event_signing_bytes(author: bloodchat.core.NodeId, seq: u64, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodchat-sync-event-v2")
+    out.push_bytes(author.bytes)
+    out.push_u64_be(seq)
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Creates and signs a `SyncEvent` with `author`'s Ed25519 identity key.
+pub fn sign_event(
+    author: bloodchat.ext_identity.IdentityRecord,
+    seq: u64,
+    payload: Vec<u8>,
+) -> SyncEvent needs { bloodchat.crypto.Crypto } fails { SyncError } {
+    let ed_sk = author.ed25519_key() catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move ed_sk)
+    let msg = event_signing_bytes(author.public.node_id, seq, payload)
+    let sig = bloodchat.crypto.Crypto.sign(ed_sk, msg)
+    SyncEvent {
+        author: author.public.node_id,
+        seq,
+        payload: payload.clone(),
+        signature: sig,
+    }
+}
+
+/// Verifies `ev.signature` against `author_pub` and confirms `author_pub.node_id` matches its keys.
+pub fn verify_event(
+    ev: SyncEvent,
+    author_pub: bloodchat.ext_identity.PublicIdentity,
+) -> bool needs { bloodchat.crypto.Crypto } {
+    if !author_pub.verify_node_id() { return false }
+    if !std.bytes.eq(author_pub.node_id.bytes, ev.author.bytes) { return false }
+    let msg = event_signing_bytes(ev.author, ev.seq, ev.payload)
+    bloodchat.crypto.Crypto.verify(author_pub.ed25519_pub, msg, ev.signature)
 }
 
 pub fn encode_event(ev: SyncEvent) -> Vec<u8> {
@@ -229,6 +342,7 @@ pub fn encode_event(ev: SyncEvent) -> Vec<u8> {
     out.push_byte(SYNC_EVENT_VERSION)
     out.push_bytes(ev.author.bytes)
     out.push_u64_be(ev.seq)
+    out.push_bytes(ev.signature)
     out.push_u32_be(ev.payload.len().to_u32())
     out.push_bytes(ev.payload)
     out.into_vec()
@@ -251,20 +365,24 @@ priv fn read_u64_be(raw: [u8], pos: u64) -> u64 fails { SyncError } {
 }
 
 pub fn decode_event(raw: [u8]) -> SyncEvent fails { SyncError } {
-    if raw.len < 49 { fail .InvalidEvent }
+    // 4 magic + 1 ver + 32 author + 8 seq + 64 sig + 4 len = 113 bytes
+    if raw.len < 113 { fail .InvalidEvent }
     if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'E' || raw[3] != 'V' { fail .InvalidEvent }
     if raw[4] != SYNC_EVENT_VERSION { fail .InvalidEvent }
     let author_bytes = [0u8; 32]
     for i in 0..32 { author_bytes[i] = raw[5 + i] }
     let seq = read_u64_be(raw, 37)?
-    let plen = read_u32_be(raw, 45)?.to_u64()
-    if 49 + plen != raw.len { fail .InvalidEvent }
+    let sig = [0u8; 64]
+    for i in 0..64 { sig[i] = raw[45 + i] }
+    let plen = read_u32_be(raw, 109)?.to_u64()
+    if 113 + plen != raw.len { fail .InvalidEvent }
     let payload: Vec<u8> = []
-    for i in 0..plen { payload.push(raw[49 + i]) }
+    for i in 0..plen { payload.push(raw[113 + i]) }
     SyncEvent {
         author: bloodchat.core.NodeId { bytes: author_bytes },
         seq,
-        payload,
+        payload: payload.clone(),
+        signature: sig,
     }
 }
 
@@ -282,9 +400,40 @@ priv fn encode_u64(v: u64) -> Vec<u8> {
     b.into_vec()
 }
 
-/// Validates per-author monotonic `(author, seq)` watermark and persists the event in `service Store`.
-/// Rejects `seq == 0` and any `seq <= highest_seen` with `SyncError.ReplayDetected`.
-pub fn ingest_event(ev: SyncEvent) needs { bloodchat.core.Store } fails { SyncError } {
+/// Verifies `ev`'s Ed25519 signature against `author_pub`, checks monotonic `(author, seq)`,
+/// and persists to `EncryptedSqliteDb`, distinguishing damaged watermark records from missing ones.
+pub fn ingest_event_db(
+    mut db: EncryptedSqliteDb,
+    ev: SyncEvent,
+    author_pub: bloodchat.ext_identity.PublicIdentity,
+) needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    if !verify_event(ev, author_pub) { fail .InvalidSignature }
+    if ev.seq == 0 { fail .ReplayDetected }
+    let wm_key = watermark_key(ev.author)
+    let wm_bytes = db.get(wm_key) catch {
+        std.NotFound {} => Vec.new<u8>()
+        e => fail e
+    }
+    let highest: u64 = if wm_bytes.is_empty() {
+        0
+    } else {
+        if wm_bytes.len() != 8 { fail .StoreCorrupt }
+        read_u64_be(wm_bytes, 0)?
+    }
+    if ev.seq <= highest {
+        fail .ReplayDetected
+    }
+    db.put(event_key(ev.author, ev.seq), encode_event(ev))?
+    db.put(wm_key, encode_u64(ev.seq))?
+}
+
+/// Verifies `ev`'s Ed25519 signature against `author_pub`, checks monotonic `(author, seq)`,
+/// and persists to `service Store`.
+pub fn ingest_event(
+    ev: SyncEvent,
+    author_pub: bloodchat.ext_identity.PublicIdentity,
+) needs { bloodchat.crypto.Crypto, bloodchat.core.Store } fails { SyncError } {
+    if !verify_event(ev, author_pub) { fail .InvalidSignature }
     if ev.seq == 0 { fail .ReplayDetected }
     let wm_key = watermark_key(ev.author)
     let highest: u64 = match try bloodchat.core.Store.get(wm_key) {
@@ -309,15 +458,9 @@ pub fn load_event(author: bloodchat.core.NodeId, seq: u64) -> SyncEvent needs { 
     decode_event(raw)?
 }
 
-pub struct OutboundEntry {
-    pub id: u64,
-    pub peer: bloodchat.core.PeerAddr,
-    pub payload: Vec<u8>,
-}
-
 /// Persistent offline/warmup outbound queue and sync extension (`bc/sync/1`).
-/// Persists its outbox index in `service Store` so queued messages survive restarts
-/// and are delivered once, in FIFO order.
+/// Persists its outbox index in encrypted storage, flushes queued messages before new sends,
+/// stops at the first failure per peer to preserve FIFO order, and reports storage write failures.
 pub struct SyncExtension {
     pub next_outbox_id: u64,
     pub pending_ids: Vec<u64>,
@@ -365,8 +508,22 @@ priv fn sync_load_index(mut ext: SyncExtension) needs { bloodchat.core.Store } f
     }
 }
 
+priv fn sync_load_index_db(mut ext: SyncExtension, mut db: EncryptedSqliteDb) needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    let raw = db.get(OUTBOX_INDEX_KEY) catch {
+        std.NotFound {} => return
+        e => fail e
+    }
+    let (next_id, ids) = decode_outbox_index(raw)?
+    ext.next_outbox_id = next_id
+    ext.pending_ids = ids
+}
+
 priv fn sync_save_index(ext: SyncExtension) needs { bloodchat.core.Store } {
     bloodchat.core.Store.put(OUTBOX_INDEX_KEY, encode_outbox_index(ext.next_outbox_id, ext.pending_ids))
+}
+
+priv fn sync_save_index_db(ext: SyncExtension, mut db: EncryptedSqliteDb) needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    db.put(OUTBOX_INDEX_KEY, encode_outbox_index(ext.next_outbox_id, ext.pending_ids))?
 }
 
 /// Opens a `SyncExtension` and recovers any persisted queued outbound messages from `service Store`.
@@ -411,15 +568,90 @@ priv fn decode_outbox(raw: [u8]) -> (bloodchat.core.PeerAddr, Vec<u8>) fails { S
     (peer, payload)
 }
 
-/// Queues an outbound payload in encrypted `service Store` (used while offline or warming up),
-/// or delivers it immediately if `relay_ready` is true.
+priv fn peer_in_list(list: Vec<str>, addr: str) -> bool {
+    for p in list {
+        if p == addr { return true }
+    }
+    false
+}
+
+/// Flushes queued outbound messages directly against `EncryptedSqliteDb`, stopping at the first
+/// failure per peer to preserve strict FIFO ordering and calling `send_fn` (which encrypts
+/// plaintext with the live session at send time).
+pub fn SyncExtension.flush_outbox_db(
+    mut ext: SyncExtension,
+    mut db: EncryptedSqliteDb,
+    send_fn: |bloodchat.core.PeerAddr, [u8]| -> bool,
+) -> u64 needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    sync_load_index_db(mut ext, mut db)?
+    if !ext.relay_ready { return 0 }
+    let remaining: Vec<u64> = []
+    let blocked_peers: Vec<str> = []
+    let delivered: u64 = 0
+    for id in ext.pending_ids {
+        let key = outbox_key(id)
+        let raw = db.get(key) catch {
+            std.NotFound {} => continue
+            e => fail e
+        }
+        let (peer, payload) = decode_outbox(raw)?
+        let pstr = peer.as_str()
+        if peer_in_list(blocked_peers, pstr) {
+            remaining.push(id)
+            continue
+        }
+        if send_fn(peer, payload) {
+            let _ = db.delete(key)?
+            delivered += 1
+        } else {
+            blocked_peers.push(pstr)
+            remaining.push(id)
+        }
+    }
+    ext.pending_ids = remaining
+    sync_save_index_db(ext, mut db)?
+    delivered
+}
+
+/// Enqueues plaintext in `EncryptedSqliteDb` or delivers it via `send_fn` (which encrypts at
+/// send time). Always flushes queued messages first so new messages never jump ahead of older ones,
+/// and explicitly fails with `SyncError.StoreWriteFailed` if persisting to SQLite fails.
+pub fn SyncExtension.enqueue_or_send_db(
+    mut ext: SyncExtension,
+    mut db: EncryptedSqliteDb,
+    peer: bloodchat.core.PeerAddr,
+    plaintext: [u8],
+    send_fn: |bloodchat.core.PeerAddr, [u8]| -> bool,
+) -> bool needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    sync_load_index_db(mut ext, mut db)?
+    if ext.relay_ready && !ext.pending_ids.is_empty() {
+        let _ = ext.flush_outbox_db(mut db, send_fn)?
+    }
+    if ext.relay_ready && ext.pending_ids.is_empty() {
+        if send_fn(peer, plaintext) {
+            return true
+        }
+    }
+    let id = ext.next_outbox_id
+    db.put(outbox_key(id), encode_outbox(peer, plaintext))?
+    ext.next_outbox_id += 1
+    ext.pending_ids.push(id)
+    sync_save_index_db(ext, mut db)?
+    false
+}
+
+/// Queues an outbound payload in `service Store` or delivers it over `service Transport`.
+/// Always flushes queued messages first so new messages never jump ahead of queued ones.
 pub fn SyncExtension.enqueue_or_send(
     mut ext: SyncExtension,
     peer: bloodchat.core.PeerAddr,
     payload: [u8],
 ) -> bool needs { bloodchat.core.Store, bloodchat.core.Transport } fails { SyncError } {
     sync_load_index(mut ext)?
-    if ext.relay_ready {
+    if ext.relay_ready && !ext.pending_ids.is_empty() {
+        let _ = ext.flush_outbox()?
+    }
+    if ext.relay_ready && ext.pending_ids.is_empty() {
         let sent = try {
             let sid = bloodchat.core.Transport.open_stream(peer)?
             bloodchat.core.Transport.send_stream(peer, sid, payload)?
@@ -438,19 +670,25 @@ pub fn SyncExtension.enqueue_or_send(
     false
 }
 
-/// Flushes queued outbound messages once the relay/transport is ready.
-/// Recovers persisted outbox state from `service Store` so restarts deliver queued messages once, in order.
+/// Flushes queued outbound messages once the relay/transport is ready, stopping at the first
+/// failure per peer so message order is preserved.
 pub fn SyncExtension.flush_outbox(
     mut ext: SyncExtension,
 ) -> u64 needs { bloodchat.core.Store, bloodchat.core.Transport } fails { SyncError } {
     sync_load_index(mut ext)?
     if !ext.relay_ready { return 0 }
     let remaining: Vec<u64> = []
+    let blocked_peers: Vec<str> = []
     let delivered: u64 = 0
     for id in ext.pending_ids {
         let key = outbox_key(id)
         let raw = bloodchat.core.Store.get(key) catch { std.NotFound {} => continue }
         let (peer, payload) = decode_outbox(raw)?
+        let pstr = peer.as_str()
+        if peer_in_list(blocked_peers, pstr) {
+            remaining.push(id)
+            continue
+        }
         let ok = try {
             let sid = bloodchat.core.Transport.open_stream(peer)?
             bloodchat.core.Transport.send_stream(peer, sid, payload)?
@@ -461,6 +699,7 @@ pub fn SyncExtension.flush_outbox(
             let _ = bloodchat.core.Store.delete(key)
             delivered += 1
         } else {
+            blocked_peers.push(pstr)
             remaining.push(id)
         }
     }

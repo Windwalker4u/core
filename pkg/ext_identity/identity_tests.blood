@@ -96,6 +96,28 @@ test "generate, encrypt, persist, reload, and verify Ed25519, X25519, usable ML-
         let pt = bloodchat.crypto.Crypto.aead_open(shared_b, nonce, "x25519-check", ct)?
         assert std.bytes.eq(pt, "hello-bob")
 
+        // Verify saved private destination key accessor works after reload.
+        assert loaded.relay_destination_private()? == "alice-i2p-priv"
+
+        // Verify two saves produce distinct random nonces (nonce uniqueness).
+        let blob1 = bloodchat.core.Store.get(KEYSTORE_KEY)?
+        save_encrypted(loaded, "correct-horse-battery-staple", KdfParams.fast_test())?
+        let blob2 = bloodchat.core.Store.get(KEYSTORE_KEY)?
+        assert !std.bytes.eq(blob1[33..45], blob2[33..45])
+
+        // Verify absurd Argon2id memory parameter (4 TiB) is rejected before KDF execution.
+        let dos_blob = blob2.clone()
+        dos_blob[5] = 0xffu8
+        dos_blob[6] = 0xffu8
+        dos_blob[7] = 0xffu8
+        dos_blob[8] = 0xffu8
+        bloodchat.core.Store.put(KEYSTORE_KEY, dos_blob)
+        match try load_encrypted("correct-horse-battery-staple") {
+            .Err(e) => { assert e == .InvalidFormat }
+            .Ok(unexpected) => { IdentityRecord.wipe(move unexpected); assert false }
+        }
+        bloodchat.core.Store.put(KEYSTORE_KEY, blob2)
+
         // Tampering with stored ciphertext must fail AEAD authentication.
         let raw = bloodchat.core.Store.get(KEYSTORE_KEY)?
         let last = raw.len() - 1
@@ -134,30 +156,45 @@ test "generate rejects invalid I2P destination base64" {
     }
 }
 
-test "TOFU fingerprint verification trusts first use, matches repeat, and flags key change" {
-    provide { std.sys.Random.Fixed, FailingKemBackend, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
-        let rec = IdentityRecord.generate(false, "", [])?
-        defer IdentityRecord.wipe(move rec)
+test "TOFU rejects spoofed NodeId at first contact and detects swapped relay addresses" {
+    provide { std.sys.Random.Live, FailingKemBackend, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
+        let dest_pub = sample_i2p_dest_b64()?
+        let victim = IdentityRecord.generate(false, dest_pub, std.bytes.of_str("victim-priv"))?
+        defer IdentityRecord.wipe(move victim)
+        let attacker = IdentityRecord.generate(false, dest_pub, std.bytes.of_str("attacker-priv"))?
+        defer IdentityRecord.wipe(move attacker)
 
-        let first = verify_tofu(rec.public)
+        // Attacker tries to claim victim's NodeId with attacker's keys at first contact.
+        let spoofed = PublicIdentity {
+            node_id: victim.public.node_id,
+            ed25519_pub: attacker.public.ed25519_pub,
+            x25519_pub: attacker.public.x25519_pub,
+            has_mlkem768: false,
+            mlkem768_pub: [0u8; 1184],
+            relay_dest_pub: dest_pub.clone(),
+            relay_addr: .Some(bloodchat.i2p_relay.peer_addr_from_i2p_destination(dest_pub)?),
+        }
+        assert verify_tofu(spoofed) == .InvalidIdentity
+        assert (try spoofed.to_peer_identity()) is .Err(.InvalidNodeId)
+
+        // Genuine victim is trusted on first use and matches on repeat.
+        let first = verify_tofu(victim.public)
         assert first is .FirstUseTrusted { .. }
-
-        let second = verify_tofu(rec.public)
+        let second = verify_tofu(victim.public)
         assert second is .VerifiedMatch { .. }
 
-        let mutated_ed = rec.public.ed25519_pub
-        mutated_ed[0] = mutated_ed[0] ^ 0xffu8
-        let spoofed = PublicIdentity {
-            node_id: rec.public.node_id,
-            ed25519_pub: mutated_ed,
-            x25519_pub: rec.public.x25519_pub,
-            has_mlkem768: rec.public.has_mlkem768,
-            mlkem768_pub: rec.public.mlkem768_pub,
-            relay_dest_pub: "",
-            relay_addr: .None,
+        // Swapping the relay address for the same keys must trigger Mismatch.
+        let other_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("b", 51)}q.b32.i2p")?
+        let swapped = PublicIdentity {
+            node_id: victim.public.node_id,
+            ed25519_pub: victim.public.ed25519_pub,
+            x25519_pub: victim.public.x25519_pub,
+            has_mlkem768: victim.public.has_mlkem768,
+            mlkem768_pub: victim.public.mlkem768_pub,
+            relay_dest_pub: dest_pub,
+            relay_addr: .Some(other_addr),
         }
-        let third = verify_tofu(spoofed)
-        assert third is .Mismatch { .. }
+        assert verify_tofu(swapped) is .Mismatch { .. }
     }
 }
 
