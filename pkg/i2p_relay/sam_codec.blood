@@ -14,6 +14,7 @@ pub enum SamError {
     ProtocolError,
     ResultError { code: str, message: str },
     NonLoopbackAddress,
+    DatagramsUnavailable,
     Closed,
     IoError,
 }

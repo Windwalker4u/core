@@ -654,8 +654,10 @@ pub fn SyncExtension.enqueue_or_send(
     if ext.relay_ready && ext.pending_ids.is_empty() {
         let sent = try {
             let sid = bloodchat.core.Transport.open_stream(peer)?
-            bloodchat.core.Transport.send_stream(peer, sid, payload)?
-            bloodchat.core.Transport.close_stream(peer, sid)?
+            let send_res = try bloodchat.core.Transport.send_stream(peer, sid, payload)
+            let close_res = try bloodchat.core.Transport.close_stream(peer, sid)
+            if send_res is .Err(e) { fail e }
+            if close_res is .Err(e) { fail e }
             true
         }
         if sent is .Ok(_) {
@@ -691,8 +693,10 @@ pub fn SyncExtension.flush_outbox(
         }
         let ok = try {
             let sid = bloodchat.core.Transport.open_stream(peer)?
-            bloodchat.core.Transport.send_stream(peer, sid, payload)?
-            bloodchat.core.Transport.close_stream(peer, sid)?
+            let send_res = try bloodchat.core.Transport.send_stream(peer, sid, payload)
+            let close_res = try bloodchat.core.Transport.close_stream(peer, sid)
+            if send_res is .Err(e) { fail e }
+            if close_res is .Err(e) { fail e }
             true
         }
         if ok is .Ok(_) {

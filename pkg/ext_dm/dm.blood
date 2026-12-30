@@ -334,6 +334,7 @@ pub fn DmSession.open_message(
 
 /// Encrypts `plaintext` and transmits it over the active `bloodchat.core.Transport`
 /// (direct `pkg/p2p` or transparent fallback through `pkg/i2p_relay`).
+/// Always closes the opened stream even when `send_stream` fails.
 pub fn DmSession.send_message(
     mut sess: DmSession,
     plaintext: [u8],
@@ -342,11 +343,10 @@ pub fn DmSession.send_message(
     let stream_id = bloodchat.core.Transport.open_stream(sess.peer_addr) catch {
         _ => fail .TransportFailed
     }
-    bloodchat.core.Transport.send_stream(sess.peer_addr, stream_id, wire) catch {
-        _ => fail .TransportFailed
-    }
-    bloodchat.core.Transport.close_stream(sess.peer_addr, stream_id) catch {
-        _ => fail .TransportFailed
+    let send_res = try bloodchat.core.Transport.send_stream(sess.peer_addr, stream_id, wire)
+    let close_res = try bloodchat.core.Transport.close_stream(sess.peer_addr, stream_id)
+    if send_res is .Err(_) || close_res is .Err(_) {
+        fail .TransportFailed
     }
     stream_id
 }

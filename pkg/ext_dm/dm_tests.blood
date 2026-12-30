@@ -500,3 +500,90 @@ test "direct messaging falls back to a live local loopback SAMv3.3 router over r
         }
     }
 }
+
+priv struct FlakySendState {
+    fail_first_send: bool,
+    opens: u64,
+    closes: u64,
+    delivered: Vec<Vec<u8>>,
+}
+
+priv layer FlakySendTransport(st: std.sync.Shared<std.sync.Mutex<FlakySendState>>): bloodchat.core.Transport {
+    fn open_stream(_peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
+        let id = st.with_mutex(|mut s: FlakySendState| { s.opens += 1; s.opens })
+        bloodchat.core.StreamId { value: id }
+    }
+    fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
+        let should_fail = st.with_mutex(|mut s: FlakySendState| {
+            if s.fail_first_send {
+                s.fail_first_send = false
+                true
+            } else {
+                let copy: Vec<u8> = []
+                for i in 0..data.len { copy.push(data[i]) }
+                s.delivered.push(copy)
+                false
+            }
+        })
+        if should_fail { fail .Unreachable }
+    }
+    fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {
+        st.with_mutex(|mut s: FlakySendState| { s.closes += 1 })
+    }
+    fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {}
+}
+
+test "DmSession.send_message closes opened stream on send failure and cleans up on retry" {
+    let flaky = std.sync.Shared.new_mutex(FlakySendState {
+        fail_first_send: true,
+        opens: 0,
+        closes: 0,
+        delivered: [],
+    })
+    defer std.sync.Shared.release_mutex(move flaky)
+
+    let sam_st = std.sync.Shared.new_mutex(LoopbackSamRouterState {
+        next_fd: 10,
+        dest_counter: 0,
+        replies: Map.new(),
+        stream_fds: Map.new(),
+        relayed_stream_payloads: [],
+    })
+    defer std.sync.Shared.release_mutex(move sam_st)
+
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+        LoopbackSamRouterNet(sam_st),
+        FlakySendTransport(flaky),
+    } {
+        let alice_id = bloodchat.ext_identity.IdentityRecord.generate_with_sam(true, bloodchat.i2p_relay.SamEndpoint.default_local())?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice_id)
+        let bob_id = bloodchat.ext_identity.IdentityRecord.generate_with_sam(true, bloodchat.i2p_relay.SamEndpoint.default_local())?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move bob_id)
+
+        let init = dm_handshake_start()?
+        let resp = dm_handshake_respond(init.hello, bob_id) catch {
+            e => { bloodchat.core.Initiator.cancel(move init); fail e }
+        }
+        let done = dm_handshake_complete(move init, resp.reply, alice_id, bob_id.public) catch {
+            e => { bloodchat.core.Responder.cancel(move resp); fail e }
+        }
+        let InitiatorFinish { finish_flight, session: alice } = done
+        defer DmSession.wipe(move alice)
+        let bob = dm_handshake_accept(move resp, finish_flight, bob_id, alice_id.public)?
+        defer DmSession.wipe(move bob)
+
+        // First send fails in send_stream -> opened stream MUST still be closed!
+        assert (try alice.send_message("first-attempt")) is .Err(.TransportFailed)
+        assert flaky.with_mutex(|mut s: FlakySendState| { s.opens == 1 && s.closes == 1 })
+
+        // Retry succeeds and closes its stream cleanly too.
+        let _ = alice.send_message("retry-attempt")?
+        assert flaky.with_mutex(|mut s: FlakySendState| { s.opens == 2 && s.closes == 2 })
+        let wire = flaky.with_mutex(|mut s: FlakySendState| { s.delivered[0].clone() })
+        assert std.bytes.eq(bob.open_message(wire)?.body, "retry-attempt")
+    }
+}

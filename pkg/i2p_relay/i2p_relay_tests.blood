@@ -390,3 +390,113 @@ test "SamSession opens PRIMARY, STREAM, DATAGRAM, accepts streams, hides private
     let sent_dgram = st.with_mutex(|mut s: MockSamState| { s.sent_udp[0].clone() })
     assert std.bytes.eq(sent_dgram, "3.0 bc-main-dgram ${sender_b64}\npq-dgram")
 }
+
+priv layer MockSam31Net(state: std.sync.Shared<std.sync.Mutex<MockSamState>>): std.sys.Net {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        let raw = state.with_mutex(|mut s: MockSamState| { let id = s.next_fd; s.next_fd += 1; id })
+        std.os.from_raw(raw)
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        assert is_loopback_addr(addr)
+        let raw = state.with_mutex(|mut s: MockSamState| {
+            let id = s.next_fd
+            s.next_fd += 1
+            s.replies.insert(id, Vec.new<u8>())
+            id
+        })
+        std.os.from_raw(raw)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 47655 }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let text = match try std.text.from_utf8_slice(bytes) {
+            .Ok(s) => s
+            .Err(_) => "<binary>"
+        }
+        state.with_mutex(|mut s: MockSamState| {
+            s.sent_tcp.push(text.clone())
+            let reply = if text.starts_with("HELLO VERSION") {
+                "HELLO REPLY RESULT=OK VERSION=3.1\n"
+            } else if text.starts_with("SESSION CREATE STYLE=STREAM") {
+                "SESSION STATUS RESULT=OK DESTINATION=PRIVATE_31==\n"
+            } else if text.starts_with("NAMING LOOKUP NAME=ME") {
+                "NAMING REPLY RESULT=OK NAME=ME VALUE=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n"
+            } else {
+                ""
+            }
+            if !reply.is_empty() {
+                let raw_id = fd.borrow().raw_fd()
+                let q = s.replies.get(raw_id) ?? Vec.new<u8>()
+                for i in 0..reply.len() { q.push(reply.byte(i)) }
+                s.replies.insert(raw_id, q)
+            }
+        })
+    }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let raw_id = fd.borrow().raw_fd()
+        let taken = state.with_mutex(|mut s: MockSamState| {
+            let q = s.replies.get(raw_id) ?? Vec.new<u8>()
+            let n = if q.len() < max_bytes { q.len() } else { max_bytes }
+            let out: Vec<u8> = []
+            let rest: Vec<u8> = []
+            for i in 0..q.len() {
+                if i < n { out.push(q[i]) } else { rest.push(q[i]) }
+            }
+            s.replies.insert(raw_id, rest)
+            out
+        })
+        into.push_bytes(taken)
+        taken.len()
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        assert is_loopback_addr(addr)
+    }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { bytes.len }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo {
+            len: 0,
+            addr: std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: DEFAULT_SAM_UDP_PORT },
+        }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+}
+
+test "SAM 3.1 stream-only router reports DatagramsUnavailable while SAM 3.3 enables datagrams" {
+    let peer = sample_peer()?
+    let st31 = std.sync.Shared.new_mutex(MockSamState {
+        next_fd: 10,
+        replies: Map.new(),
+        sent_tcp: [],
+        sent_udp: [],
+        inbound_udp: [],
+        connect_count: 0,
+    })
+    defer std.sync.Shared.release_mutex(move st31)
+
+    provide { MockSam31Net(st31) } {
+        let s31 = SamSession.connect(SamEndpoint.default_local(), "bc-31", "TRANSIENT")?
+        defer SamSession.close(move s31)
+        assert !s31.has_datagram_subsession
+        assert (try s31.send_datagram(peer, "dgram")) is .Err(.DatagramsUnavailable)
+        assert (try s31.recv_datagram(1024)) is .Err(.DatagramsUnavailable)
+    }
+}

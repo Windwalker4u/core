@@ -177,6 +177,7 @@ pub linear struct SamSession {
     pub local_public_dest: str,
     pub local_addr: Option<bloodchat.core.PeerAddr>,
     pub local_udp_port: u16,
+    pub has_datagram_subsession: bool,
 }
 
 /// Connects to a local loopback SAMv3.3 router and opens PRIMARY + STREAM + DATAGRAM subsessions.
@@ -312,6 +313,7 @@ pub fn SamSession.connect(
         local_public_dest,
         local_addr,
         local_udp_port,
+        has_datagram_subsession: supports_primary,
     }
 }
 
@@ -388,12 +390,13 @@ pub fn SamSession.accept_stream(
 }
 
 /// Sends an opaque PQ-encrypted datagram via the SAMv3.3 UDP bridge on loopback.
-/// Resolves `.b32.i2p` addresses to their full Base64 destination via `NAMING LOOKUP` first.
+/// Fails with `SamError.DatagramsUnavailable` on stream-only routers where no datagram session was opened.
 pub fn SamSession.send_datagram(
     session: SamSession,
     peer: bloodchat.core.PeerAddr,
     payload: [u8],
 ) needs { std.sys.Net } fails { SamError } {
+    if !session.has_datagram_subsession { fail .DatagramsUnavailable }
     validate_loopback(session.endpoint.udp)?
     let target_dest = match try session.naming_lookup(peer.as_str()) {
         .Ok(full) => full
@@ -406,10 +409,12 @@ pub fn SamSession.send_datagram(
 }
 
 /// Receives one inbound SAMv3.3 datagram from the local UDP socket.
+/// Fails with `SamError.DatagramsUnavailable` on stream-only routers where no datagram session was opened.
 pub fn SamSession.recv_datagram(
     session: SamSession,
     max_bytes: u64,
 ) -> SamDatagram needs { std.sys.Net } fails { SamError } {
+    if !session.has_datagram_subsession { fail .DatagramsUnavailable }
     let raw = std.bytes.Bytes.new()
     let _ = std.sys.Net.recv_from(session.udp_fd, mut raw, max_bytes) catch {
         std.sys.IoError { .. } => fail .IoError
@@ -430,6 +435,7 @@ pub fn SamSession.close(move session: SamSession) needs { std.sys.Net } {
         local_public_dest: _,
         local_addr: _,
         local_udp_port: _,
+        has_datagram_subsession: _,
     } = session
     local_private_dest.zeroize()
     std.sys.Net.close_quiet(move control_fd)
