@@ -1,6 +1,6 @@
 # Tasks · 002 Hybrid PQNoise_XX, Streams, Datagrams & Direct `pkg/p2p` Module
 
-## T004 · Implement versioned stream & datagram wire codecs
+## [x] T004 · Implement versioned stream & datagram wire codecs
 - **Builds on:** `T001`
 - **Allowed paths:** `pkg/wire/**`
 - **Done when:** Stream and 64-bit-nonce datagram encoders/decoders reject malformed/oversized frames cleanly, pass `std.Tape` fuzz tests with zero panics, and pass `@budget(max_heap_allocs: 0)` parse tests.
