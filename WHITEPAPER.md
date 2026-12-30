@@ -49,7 +49,7 @@ shared_secret = HKDF-BLAKE2s(salt, x25519_ss || mlkem768_ss, "bloodchat-pq-v1")
 ```
 
 - **Overhead:** `ML-KEM-768` adds ~2.3 KB once per session (`1,184 B` pubkey + `1,088 B` ciphertext) and **0 extra bytes per message or media frame** after symmetric keys are established (`< 0.1 ms` CPU).
-- **Identity Binding:** Peers sign `(node_id || handshake_hash)` with `Ed25519` (+ optional `ML-DSA-65`), authenticating the exact same `NodeId` whether connected directly or via I2P blind relay.
+- **Identity binding** uses Ed25519 over `node_id || i2p_b32 || handshake_hash`. Both peers must supply a canonical I2P destination even on direct links. Each signature uses the running transcript hash immediately before its encrypted payload. See the [v1 handshake format](specs/002-pqnoise-transport/spec.md).
 
 ### 3.2 `Extension` Trait & Protocol Multiplexer
 ```blood
@@ -69,8 +69,8 @@ pub trait Extension {
 
 ## 4. Official Extensions
 
-- **`ext-identity` (`bc/identity/1`):** Generates `Ed25519 + X25519 + ML-KEM-768` identity keys and optional `.b32.i2p` relay destination keys, encrypts them with `Argon2id + ChaCha20-Poly1305`, and verifies TOFU fingerprints.
-- **`ext-dm` (`bc/dm/1`):** Direct 1:1 PQ sessions using `NodeId` + optional `.b32.i2p` blind-relay hint.
+- **`ext-identity` (`bc/identity/1`):** Generates `Ed25519 + X25519 + ML-KEM-768` identity keys and I2P destination keys, encrypts them with `Argon2id + ChaCha20-Poly1305`, and verifies TOFU fingerprints.
+- **`ext-dm` (`bc/dm/1`):** Direct 1:1 PQ sessions bind both the node ID and the canonical `.b32.i2p` destination, even when no relay is used.
 - **`ext-rooms` (`bc/rooms/1`):**
   - **Private Rooms (Default):** Created locally and shared via signed invite URIs/QR codes (`bloodchat://join/...`). Invisible to relays and outsiders.
   - **Sharded Merkle DAG:** Per-room append-only DAG of signed, encrypted events; zero netsplit loss.

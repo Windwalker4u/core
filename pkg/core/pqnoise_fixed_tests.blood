@@ -1,0 +1,67 @@
+namespace bloodchat.core;
+
+// PR #4, review 6563008788. Only the KEM and entropy are fixtures.
+priv layer VectorKem: bloodchat.crypto.KemBackend {
+    fn generate(mut pk: [u8], mut _sk: [u8], _coins: [u8]) -> i32 {
+        for i in 0..pk.len { pk[i] = 0x11u8 }
+        0
+    }
+    fn encap(mut ct: [u8], mut ss: [u8], _pk: [u8], _coins: [u8]) -> i32 {
+        for i in 0..ct.len { ct[i] = 0x22u8 }
+        for i in 0..ss.len { ss[i] = 0x33u8 }
+        0
+    }
+    fn decap(mut ss: [u8], _ct: [u8], _sk: [u8]) -> i32 {
+        for i in 0..ss.len { ss[i] = 0x33u8 }
+        0
+    }
+}
+
+priv layer VectorRandom(value: u8): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> {
+        let out = Vec.with_capacity<u8>(n)
+        for _ in 0..n { out.push(value) }
+        out
+    }
+}
+
+test "PR 4 independent hybrid XX known answers" {
+    provide { VectorRandom(9), VectorKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.WithKem } {
+        let a = sample_key(1)
+        defer bloodchat.crypto.SecretKey.wipe(move a)
+        let b = sample_key(2)
+        defer bloodchat.crypto.SecretKey.wipe(move b)
+        let sa = sample_key(3)
+        defer bloodchat.crypto.SecretKey.wipe(move sa)
+        let sb = sample_key(4)
+        defer bloodchat.crypto.SecretKey.wipe(move sb)
+        let alice = identity(a, 1, "a")?
+        let bob = identity(b, 2, "b")?
+        let init = Initiator.start()?
+        assert std.enc.hex_32(bloodchat.crypto.Crypto.blake2s(init.hello)) == "4a3459ae113664918c739be734fe7019b02a6b50b4d852b657eeee44f1e94397"
+        let resp = provide { VectorRandom(10), bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.WithKem } {
+            Responder.respond(init.hello, bob, sb, b) catch { _ => { Initiator.cancel(move init); fail HandshakeError.Authentication } }
+        }
+        assert std.enc.hex_32(bloodchat.crypto.Crypto.blake2s(resp.reply)) == "e1b23816d7f51725148ea942abcff5fd264e211b6d1f02127ffb142c85e413e8"
+        let result = Initiator.complete(move init, resp.reply, bob, alice, sa, a) catch { _ => { Responder.cancel(move resp); fail HandshakeError.Authentication } }
+        assert std.enc.hex_32(bloodchat.crypto.Crypto.blake2s(result.finish)) == "2060212ad183a85f61336f2b5caf241e8548e8ad40da6d23eddb311fe442a5bb"
+        let server = Responder.accept(move resp, result.finish, alice) catch { _ => { Completion.wipe(move result); fail HandshakeError.Authentication } }
+        defer SessionKeys.wipe(move server)
+        let client = Completion.take_keys(move result)
+        defer SessionKeys.wipe(move client)
+        assert std.enc.hex_32(client.handshake_hash) == "ec95ee1a7e811278f8b4df615cfe4bb6fff31a47ab8e83465300b3d433ed1fe4"
+        assert std.bytes.eq(server.handshake_hash, client.handshake_hash)
+
+        // Compare deterministic AEAD outputs to keep secret key storage private.
+        let tx = vector_key("137a5fc54203f11acb26c7a61eead94f07d5c60d41e2e02f545c1557090ee125")?
+        defer bloodchat.crypto.SecretKey.wipe(move tx)
+        let rx = vector_key("b388e8289adb7287eb47bd55b7648437638fe065d81a240c436a4920c4792d19")?
+        defer bloodchat.crypto.SecretKey.wipe(move rx)
+        let outbound = bloodchat.crypto.Crypto.aead_seal(tx, nonce_for(0), "", "ping")?
+        let inbound = bloodchat.crypto.Crypto.aead_seal(rx, nonce_for(0), "", "pong")?
+        assert std.bytes.eq(outbound, bloodchat.crypto.Crypto.aead_seal(client.tx, nonce_for(0), "", "ping")?)
+        assert std.bytes.eq(inbound, bloodchat.crypto.Crypto.aead_seal(client.rx, nonce_for(0), "", "pong")?)
+        assert std.bytes.eq(bloodchat.crypto.Crypto.aead_open(server.rx, nonce_for(0), "", outbound)?, "ping")
+        assert std.bytes.eq(bloodchat.crypto.Crypto.aead_open(server.tx, nonce_for(0), "", inbound)?, "pong")
+    }
+}

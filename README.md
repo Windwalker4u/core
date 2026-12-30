@@ -76,7 +76,7 @@ Every payload is post-quantum encrypted inside `bloodchat-core` before reaching 
 | **Transport AEAD** | `ChaCha20-Poly1305` (256-bit) | RFC 8439 | 128-bit PQ symmetric confidentiality & integrity |
 | **Blind Relay** | I2P Garlic Routing (`SAMv3.3` -> `i2pd`) | I2P Spec | Zero-VPS NAT traversal & IP anonymity |
 | **Hash / KDF** | `BLAKE2s` / `BLAKE2b` + `HKDF` | RFC 7693 / RFC 5869 | Transcript hashing, key derivation, Merkle DAG IDs |
-| **Peer Identity** | `Ed25519` (+ optional `ML-DSA-65`) | RFC 8032 + NIST FIPS 204 | Decentralized `NodeId` & signed room events |
+| **Peer Identity** | `Ed25519` | RFC 8032 | Decentralized `NodeId` & signed room events |
 | **Keystore at Rest** | `Argon2id` + `ChaCha20-Poly1305` | RFC 9106 | Memory-hard encrypted local identity storage |
 | **Group E2EE** | Sender Keys -> `PQ-MLS` (TreeKEM) | RFC 9420 | Forward secrecy & $O(\log N)$ member revocation |
 | **Media Frame E2EE** | `SFrame` | RFC 9605 | Codec-agnostic frame-level voice & video encryption |

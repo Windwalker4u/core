@@ -1,0 +1,59 @@
+namespace bloodchat.core;
+
+// Cacophony interoperability vector from noise-c tests/vector/cacophony.txt
+// cfe25410979a87391bb9ac8d4d4bef64e9f268c6, Noise_XX_25519_ChaChaPoly_BLAKE2s.
+// Exercise the same transcript helpers without a production classical fallback.
+priv fn vector_key(hex: str) -> bloodchat.crypto.SecretKey fails { std.Malformed } {
+    let raw = [0u8; 32]
+    let _ = std.enc.hex_decode(hex, mut raw)?
+    bloodchat.crypto.SecretKey.take(mut raw)
+}
+
+test "Cacophony Noise XX handshake and three transport ciphertexts" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } {
+        let ei = vector_key("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a")?
+        defer bloodchat.crypto.SecretKey.wipe(move ei)
+        let er = vector_key("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b")?
+        defer bloodchat.crypto.SecretKey.wipe(move er)
+        let si = vector_key("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1")?
+        defer bloodchat.crypto.SecretKey.wipe(move si)
+        let sr = vector_key("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893")?
+        defer bloodchat.crypto.SecretKey.wipe(move sr)
+        let keys = classical_vector(ei, er, si, sr)?
+        defer SessionKeys.wipe(move keys)
+        let p0 = std.enc.hex_decode_vec("4361726c204d656e676572")?
+        assert std.enc.hex_str(bloodchat.crypto.Crypto.aead_seal(keys.rx, nonce_for(0), "", p0)?) == "d5e83adfaac5dc324a68f1862df54549e56d209fba707205f328b2"
+        let p1 = std.enc.hex_decode_vec("4a65616e2d426170746973746520536179")?
+        assert std.enc.hex_str(bloodchat.crypto.Crypto.aead_seal(keys.tx, nonce_for(0), "", p1)?) == "d102c9029b1f55c788f561ba7737afbccef9c9f1bf2f238167fd40ba9c1c134867"
+        let p2 = std.enc.hex_decode_vec("457567656e2042f6686d20766f6e2042617765726b")?
+        assert std.enc.hex_str(bloodchat.crypto.Crypto.aead_seal(keys.rx, nonce_for(1), "", p2)?) == "cb1ce80960382c6d5d5e740ffb724d1432f0310b200fb6f8424120f506092744baa415e155"
+    }
+}
+
+priv fn classical_vector(ei: bloodchat.crypto.SecretKey, er: bloodchat.crypto.SecretKey, si: bloodchat.crypto.SecretKey, sr: bloodchat.crypto.SecretKey) -> SessionKeys needs { bloodchat.crypto.Crypto, std.test.Asserts } fails { HandshakeError, std.Malformed } {
+    let payload1 = std.enc.hex_decode_vec("4c756477696720766f6e204d69736573")?
+    let payload2 = std.enc.hex_decode_vec("4d757272617920526f746862617264")?
+    let payload3 = std.enc.hex_decode_vec("462e20412e20486179656b")?
+    let s = initialize("Noise_XX_25519_ChaChaPoly_BLAKE2s", "John Galt")
+    errdefer discard_transcript(move s)
+    let first = std.bytes.Bytes.new()
+    first.push_bytes(bloodchat.crypto.Crypto.x_public(ei))
+    first.push_bytes(payload1)
+    assert std.enc.hex_str(first) == "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"
+    mix_hash(mut s, bloodchat.crypto.Crypto.x_public(ei))
+    mix_hash(mut s, payload1)
+    let second = std.bytes.Bytes.new()
+    second.push_bytes(bloodchat.crypto.Crypto.x_public(er))
+    mix_hash(mut s, second)
+    mix_dh(mut s, er, bloodchat.crypto.Crypto.x_public(ei))?
+    second.push_bytes(encrypt_hash(mut s, bloodchat.crypto.Crypto.x_public(sr))?)
+    mix_dh(mut s, sr, bloodchat.crypto.Crypto.x_public(ei))?
+    second.push_bytes(encrypt_hash(mut s, payload2)?)
+    assert std.enc.hex_str(second) == "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088437c365eb362a1c991b0557fe8a7fb187d99346765d93ec63db6c1b01504ebeec55a2298d2dbff80eff034d20595153f63a196a6cead1e11b2bb13e336fa13616dd3e8b0a070c882ed3f1a78c7c06c93"
+    let third = std.bytes.Bytes.new()
+    third.push_bytes(encrypt_hash(mut s, bloodchat.crypto.Crypto.x_public(si))?)
+    mix_dh(mut s, si, bloodchat.crypto.Crypto.x_public(er))?
+    third.push_bytes(encrypt_hash(mut s, payload3)?)
+    assert std.enc.hex_str(third) == "46c3307de83b014258717d97781c1f50936d8b7d50c0722a1739654d10392d415b670c114f79b9a4f80541570f77ce88802efa4220cff733e7b5668ba38059ec904b4b8eef9448085faf51"
+    split_keys(move s, true)
+}

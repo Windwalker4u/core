@@ -30,6 +30,11 @@ pub fn KemSecret.wipe(move key: KemSecret) {
 }
 
 pub service Crypto {
+    fn x_public(key: SecretKey) -> [u8; 32];
+    fn sign_public(key: SecretKey) -> [u8; 32];
+    fn noise_mix(mut ck: SecretKey, mut cipher: SecretKey, input: SecretKey);
+    fn noise_split(mut ck: SecretKey, mut cipher: SecretKey);
+    fn hybrid(ck: SecretKey, dh: SecretKey, kem: SecretKey) -> SecretKey;
     fn random_bytes(n: u64) -> Vec<u8> fails { std.os.Errno };
     fn x25519(key: SecretKey, peer: [u8; 32]) -> SecretKey fails { std.crypto.X25519Error };
     fn mlkem768_keygen() -> KemKeyPair fails { KemError };
@@ -47,6 +52,33 @@ pub service Crypto {
 
 /// Development only. No fallback to a classical exchange when ML-KEM is unavailable.
 pub layer Crypto.PureBlood: Crypto needs { std.sys.Random } {
+    fn x_public(key: SecretKey) -> [u8; 32] {
+        std.crypto.x25519_public(key.slot[0])
+    }
+
+    fn sign_public(key: SecretKey) -> [u8; 32] {
+        std.crypto.ed25519_public(key.slot[0])
+    }
+
+    fn noise_mix(mut ck: SecretKey, mut cipher: SecretKey, input: SecretKey) {
+        noise_kdf(mut ck, mut cipher, input.slot[0])
+    }
+
+    fn noise_split(mut ck: SecretKey, mut cipher: SecretKey) {
+        noise_kdf(mut ck, mut cipher, "")
+    }
+
+    fn hybrid(ck: SecretKey, dh: SecretKey, kem: SecretKey) -> SecretKey {
+        let combined = [0u8; 64]
+        for i in 0..32 {
+            combined[i] = dh.slot[0][i]
+            combined[i + 32] = kem.slot[0][i]
+        }
+        let result = derive(ck.slot[0], combined, "bloodchat-pq-v1")
+        std.crypto.Wipe.wipe_in_place(mut combined)
+        result
+    }
+
     fn random_bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
         std.sys.Random.bytes(n)?
     }
@@ -98,12 +130,7 @@ pub layer Crypto.PureBlood: Crypto needs { std.sys.Random } {
     }
 
     fn hkdf(salt: [u8], ikm: [u8], info: [u8]) -> SecretKey {
-        let prk = [0u8; 32]
-        hmac_blake2s(salt, ikm, false, mut prk)
-        let out = [0u8; 32]
-        hmac_blake2s(prk, info, true, mut out)
-        std.crypto.Wipe.wipe_in_place(mut prk)
-        SecretKey.take(mut out)
+        derive(salt, ikm, info)
     }
 
     fn argon2id(password: [u8], salt: [u8], mem_kib: u32, iterations: u32, lanes: u32) -> SecretKey fails { std.crypto.Argon2Error } {
@@ -138,4 +165,25 @@ priv fn hmac_blake2s(key: [u8], data: [u8], expand: bool, mut out: [u8; 32]) {
     outer.finish_into_wipe(mut out)
     std.crypto.Wipe.wipe_in_place(mut digest)
     std.crypto.Wipe.wipe_in_place(mut pad)
+}
+priv fn derive(salt: [u8], ikm: [u8], info: [u8]) -> SecretKey {
+    let prk = [0u8; 32]
+    hmac_blake2s(salt, ikm, false, mut prk)
+    let out = [0u8; 32]
+    hmac_blake2s(prk, info, true, mut out)
+    std.crypto.Wipe.wipe_in_place(mut prk)
+    SecretKey.take(mut out)
+}
+
+// Noise HKDF produces two successive blocks. Overwrite both old keys in place.
+priv fn noise_kdf(mut ck: SecretKey, mut cipher: SecretKey, input: [u8]) {
+    let prk = [0u8; 32]
+    hmac_blake2s(ck.slot[0], input, false, mut prk)
+    hmac_blake2s(prk, "", true, mut ck.slot[0])
+    let second = std.bytes.Bytes.with_capacity(33)
+    second.push_bytes(ck.slot[0])
+    second.push_byte(2)
+    hmac_blake2s(prk, second, false, mut cipher.slot[0])
+    second.zeroize()
+    std.crypto.Wipe.wipe_in_place(mut prk)
 }

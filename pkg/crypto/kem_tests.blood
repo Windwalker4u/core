@@ -1,0 +1,25 @@
+namespace bloodchat.crypto;
+
+test "ML-KEM-768 provider round trip" {
+    provide { NativeKem, KemBackend.Live } {
+        let KemKeyPair { public_key, secret } = generate_kem([1u8; 64])?
+        defer KemSecret.wipe(move secret)
+        let Encapsulation { ciphertext, shared } = encapsulate(public_key, [2u8; 32])?
+        defer SecretKey.wipe(move shared)
+        let received = decapsulate(secret, ciphertext)?
+        defer SecretKey.wipe(move received)
+        assert std.bytes.eq(shared.slot[0], received.slot[0])
+    }
+}
+
+test "native boundary refuses incorrectly sized input and output buffers" {
+    provide { NativeKem } {
+        let small = [42u8; 31]
+        let pk = [0u8; 1184]
+        let ct = [0u8; 1088]
+        assert NativeKem.generate(mut pk, mut small, [0u8; 64]) != 0
+        assert NativeKem.encap(mut ct, mut small, pk, [0u8; 32]) != 0
+        assert NativeKem.decap(mut small, ct, [0u8; 2400]) != 0
+        assert std.bytes.eq(small, [42u8; 31])
+    }
+}

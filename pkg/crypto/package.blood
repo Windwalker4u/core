@@ -2,4 +2,11 @@ Package {
     name: "bloodchat.crypto"
     caps: []
     test_caps: [.Random]
+    ffi: Ffi {
+        symbols: ["bc_mlkem768_*"]
+        common: Link {
+            c_sources: ["kem_bridge.c"]
+            include_dirs: ["vendor/mlkem"]
+        }
+    }
 }

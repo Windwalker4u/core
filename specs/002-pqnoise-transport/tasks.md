@@ -7,8 +7,8 @@
 
 ## T005 · Implement sans-I/O Hybrid `PQNoise_XX` state machine
 - **Builds on:** `T002`, `T004`
-- **Allowed paths:** `pkg/core/pqnoise*`
-- **Done when:** Passes official Noise_XX and FIPS 203 ML-KEM-768 test vectors, verifies `(node_id || handshake_hash)` identity binding, hides static keys on wire, and derives separate Tx/Rx AEAD keys.
+- **Allowed paths:** `pkg/core/pqnoise*`, `pkg/core/package.blood`, `pkg/crypto/**`, `specs/002-pqnoise-transport/**`, `WHITEPAPER.md`
+- **Done when:** Passes official Noise_XX and FIPS 203 ML-KEM-768 test vectors, verifies `(node_id || i2p_b32 || handshake_hash)` identity binding, hides static keys on wire, and derives separate Tx/Rx AEAD keys.
 
 ## T006 · Implement `ExtensionRegistry` stream/datagram multiplexer
 - **Builds on:** `T003`, `T005`

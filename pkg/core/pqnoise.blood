@@ -1,0 +1,262 @@
+namespace bloodchat.core;
+
+@derive(Copy, Eq)
+pub enum HandshakeError { BadLength, BadKey, Authentication, CryptoUnavailable }
+
+priv linear struct Transcript {
+    hash: [u8; 32],
+    ck: bloodchat.crypto.SecretKey,
+    key: bloodchat.crypto.SecretKey,
+    counter: u64,
+}
+
+pub linear struct SessionKeys {
+    tx: bloodchat.crypto.SecretKey,
+    rx: bloodchat.crypto.SecretKey,
+    handshake_hash: [u8; 32],
+}
+
+pub fn SessionKeys.wipe(move keys: SessionKeys) {
+    let SessionKeys { tx, rx, handshake_hash: _ } = keys
+    bloodchat.crypto.SecretKey.wipe(move tx)
+    bloodchat.crypto.SecretKey.wipe(move rx)
+}
+
+priv fn discard_transcript(move s: Transcript) {
+    let Transcript { ck, key, hash: _, counter: _ } = s
+    bloodchat.crypto.SecretKey.wipe(move ck)
+    bloodchat.crypto.SecretKey.wipe(move key)
+}
+
+priv fn mix_hash(mut s: Transcript, data: [u8]) needs { bloodchat.crypto.Crypto } {
+    let input = std.bytes.Bytes.with_capacity(32 + data.len)
+    input.push_bytes(s.hash)
+    input.push_bytes(data)
+    s.hash = bloodchat.crypto.Crypto.blake2s(input)
+}
+
+priv fn initialize(protocol: str, prologue: [u8]) -> Transcript needs { bloodchat.crypto.Crypto } {
+    let hash = [0u8; 32]
+    if protocol.len() > 32 {
+        hash = bloodchat.crypto.Crypto.blake2s(protocol)
+    } else {
+        for i in 0..protocol.len() { hash[i] = protocol.byte(i) }
+    }
+    let initial = hash
+    let zero = [0u8; 32]
+    let s = Transcript { hash, ck: bloodchat.crypto.SecretKey.take(mut initial), key: bloodchat.crypto.SecretKey.take(mut zero), counter: 0 }
+    mix_hash(mut s, prologue)
+    s
+}
+
+priv fn mix_dh(mut s: Transcript, key: bloodchat.crypto.SecretKey, remote: [u8; 32]) needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    let dh = bloodchat.crypto.Crypto.x25519(key, remote) catch { _ => fail .BadKey }
+    defer bloodchat.crypto.SecretKey.wipe(move dh)
+    bloodchat.crypto.Crypto.noise_mix(mut s.ck, mut s.key, dh)
+    s.counter = 0
+}
+
+priv fn mix_hybrid(mut s: Transcript, key: bloodchat.crypto.SecretKey, remote: [u8; 32], kem: bloodchat.crypto.SecretKey) needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    let dh = bloodchat.crypto.Crypto.x25519(key, remote) catch { _ => fail .BadKey }
+    defer bloodchat.crypto.SecretKey.wipe(move dh)
+    let combined = bloodchat.crypto.Crypto.hybrid(s.ck, dh, kem)
+    defer bloodchat.crypto.SecretKey.wipe(move combined)
+    bloodchat.crypto.Crypto.noise_mix(mut s.ck, mut s.key, combined)
+    s.counter = 0
+}
+
+priv fn nonce_for(n: u64) -> [u8; 12] {
+    let nonce = [0u8; 12]
+    std.bytes.store_u64_le_slice(mut nonce, 4, n)
+    nonce
+}
+
+priv fn encrypt_hash(mut s: Transcript, data: [u8]) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    let sealed = bloodchat.crypto.Crypto.aead_seal(s.key, nonce_for(s.counter), s.hash, data) catch { _ => fail .CryptoUnavailable }
+    s.counter += 1
+    mix_hash(mut s, sealed)
+    sealed
+}
+
+priv fn decrypt_hash(mut s: Transcript, sealed: [u8]) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    let data = bloodchat.crypto.Crypto.aead_open(s.key, nonce_for(s.counter), s.hash, sealed) catch { _ => fail .Authentication }
+    s.counter += 1
+    mix_hash(mut s, sealed)
+    data
+}
+
+priv fn split_keys(move s: Transcript, initiator: bool) -> SessionKeys needs { bloodchat.crypto.Crypto } {
+    let Transcript { ck, key, hash, counter: _ } = s
+    bloodchat.crypto.Crypto.noise_split(mut ck, mut key)
+    if initiator {
+        SessionKeys { tx: ck, rx: key, handshake_hash: hash }
+    } else {
+        SessionKeys { tx: key, rx: ck, handshake_hash: hash }
+    }
+}
+
+// Expected identities come from the caller's trusted peer records.
+pub struct PeerIdentity {
+    node: NodeId,
+    address: PeerAddr,
+    signing_key: [u8; 32],
+}
+
+priv fn signed_binding(peer: PeerIdentity, hash: [u8; 32]) -> Vec<u8> {
+    let msg = std.bytes.Bytes.with_capacity(124)
+    msg.push_bytes(peer.node.bytes)
+    msg.push_str(peer.address.as_str())
+    msg.push_bytes(hash)
+    msg.into_vec()
+}
+
+priv fn write_identity(mut s: Transcript, peer: PeerIdentity, signing: bloodchat.crypto.SecretKey) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    if !std.bytes.eq(bloodchat.crypto.Crypto.sign_public(signing), peer.signing_key) { fail .BadKey }
+    let signature = bloodchat.crypto.Crypto.sign(signing, signed_binding(peer, s.hash))
+    encrypt_hash(mut s, signature)?
+}
+
+priv fn read_identity(mut s: Transcript, peer: PeerIdentity, sealed: [u8]) needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    let binding = signed_binding(peer, s.hash)
+    let signature = decrypt_hash(mut s, sealed)?
+    if !bloodchat.crypto.Crypto.verify(peer.signing_key, binding, signature) { fail .Authentication }
+}
+
+priv fn ephemeral() -> bloodchat.crypto.SecretKey needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    let bytes = bloodchat.crypto.Crypto.random_bytes(32) catch { _ => fail .CryptoUnavailable }
+    defer bytes.zeroize()
+    if bytes.len() != 32 { fail .CryptoUnavailable }
+    let raw = [0u8; 32]
+    for i in 0..32 { raw[i] = bytes[i] }
+    bloodchat.crypto.SecretKey.take(mut raw)
+}
+
+priv fn point(data: [u8]) -> [u8; 32] fails { HandshakeError } {
+    if data.len != 32 { fail .BadLength }
+    let key = [0u8; 32]
+    for i in 0..32 { key[i] = data[i] }
+    key
+}
+
+priv fn begin_transcript(hello: [u8]) -> Transcript needs { bloodchat.crypto.Crypto } {
+    let s = initialize("BloodChat_PQNoise_XX_25519+MLKEM768_ChaChaPoly_BLAKE2s_v1", "")
+    mix_hash(mut s, hello[..32])
+    mix_hash(mut s, hello[32..])
+    s
+}
+
+/// Each flight consumes its predecessor, including on failure.
+pub linear struct Initiator {
+    priv state: Transcript,
+    priv eph: bloodchat.crypto.SecretKey,
+    priv kem: bloodchat.crypto.KemSecret,
+    hello: Vec<u8>,
+}
+
+pub linear struct Responder {
+    priv state: Transcript,
+    priv eph: bloodchat.crypto.SecretKey,
+    reply: Vec<u8>,
+}
+
+pub linear struct Completion { keys: SessionKeys, finish: Vec<u8> }
+
+pub fn Initiator.cancel(move pending: Initiator) {
+    let Initiator { state, eph, kem, hello: _ } = pending
+    discard_transcript(move state)
+    bloodchat.crypto.SecretKey.wipe(move eph)
+    bloodchat.crypto.KemSecret.wipe(move kem)
+}
+
+pub fn Responder.cancel(move pending: Responder) {
+    let Responder { state, eph, reply: _ } = pending
+    discard_transcript(move state)
+    bloodchat.crypto.SecretKey.wipe(move eph)
+}
+
+pub fn Initiator.start() -> Initiator needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    let eph = ephemeral()?
+    errdefer bloodchat.crypto.SecretKey.wipe(move eph)
+    let pair = bloodchat.crypto.Crypto.mlkem768_keygen() catch { _ => fail .CryptoUnavailable }
+    let public_key = pair.public_key
+    let secret = bloodchat.crypto.KemKeyPair.take_secret(move pair)
+    let hello = std.bytes.Bytes.with_capacity(1216)
+    hello.push_bytes(bloodchat.crypto.Crypto.x_public(eph))
+    hello.push_bytes(public_key)
+    let state = begin_transcript(hello)
+    Initiator { state, eph, kem: secret, hello: hello.into_vec() }
+}
+
+pub fn Responder.respond(hello: [u8], local: PeerIdentity, dh_key: bloodchat.crypto.SecretKey, signing: bloodchat.crypto.SecretKey) -> Responder needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    if hello.len != 1216 { fail .BadLength }
+    let remote = point(hello[..32])?
+    let pk = [0u8; 1184]
+    for i in 0..1184 { pk[i] = hello[32 + i] }
+    let enc = bloodchat.crypto.Crypto.mlkem768_encap(pk) catch {
+        bloodchat.crypto.KemError.Unavailable => fail .CryptoUnavailable
+        _ => fail .BadKey
+    }
+    let ciphertext = enc.ciphertext
+    let shared = bloodchat.crypto.Encapsulation.take_shared(move enc)
+    defer bloodchat.crypto.SecretKey.wipe(move shared)
+    let eph = ephemeral()?
+    errdefer bloodchat.crypto.SecretKey.wipe(move eph)
+    let state = begin_transcript(hello)
+    errdefer discard_transcript(move state)
+    let reply = std.bytes.Bytes.with_capacity(1248)
+    reply.push_bytes(bloodchat.crypto.Crypto.x_public(eph))
+    reply.push_bytes(ciphertext)
+    mix_hash(mut state, reply)
+    mix_hybrid(mut state, eph, remote, shared)?
+    reply.push_bytes(encrypt_hash(mut state, bloodchat.crypto.Crypto.x_public(dh_key))?)
+    mix_dh(mut state, dh_key, remote)?
+    reply.push_bytes(write_identity(mut state, local, signing)?)
+    Responder { state, eph, reply: reply.into_vec() }
+}
+
+pub fn Initiator.complete(move pending: Initiator, reply: [u8], expected: PeerIdentity, local: PeerIdentity, dh_key: bloodchat.crypto.SecretKey, signing: bloodchat.crypto.SecretKey) -> Completion needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    let Initiator { state, eph, kem, hello: _ } = pending
+    defer bloodchat.crypto.SecretKey.wipe(move eph)
+    defer bloodchat.crypto.KemSecret.wipe(move kem)
+    errdefer discard_transcript(move state)
+    if reply.len != 1248 { fail .BadLength }
+    let remote = point(reply[..32])?
+    let ct = [0u8; 1088]
+    for i in 0..1088 { ct[i] = reply[32 + i] }
+    let shared = bloodchat.crypto.Crypto.mlkem768_decap(kem, ct) catch {
+        bloodchat.crypto.KemError.Unavailable => fail .CryptoUnavailable
+        _ => fail .Authentication
+    }
+    defer bloodchat.crypto.SecretKey.wipe(move shared)
+    mix_hash(mut state, reply[..1120])
+    mix_hybrid(mut state, eph, remote, shared)?
+    let remote_static = point(decrypt_hash(mut state, reply[1120..1168])?)?
+    mix_dh(mut state, eph, remote_static)?
+    read_identity(mut state, expected, reply[1168..])?
+    let finish = std.bytes.Bytes.with_capacity(128)
+    finish.push_bytes(encrypt_hash(mut state, bloodchat.crypto.Crypto.x_public(dh_key))?)
+    mix_dh(mut state, dh_key, remote)?
+    finish.push_bytes(write_identity(mut state, local, signing)?)
+    Completion { keys: split_keys(move state, true), finish: finish.into_vec() }
+}
+
+pub fn Responder.accept(move pending: Responder, finish: [u8], expected: PeerIdentity) -> SessionKeys needs { bloodchat.crypto.Crypto } fails { HandshakeError } {
+    let Responder { state, eph, reply: _ } = pending
+    defer bloodchat.crypto.SecretKey.wipe(move eph)
+    errdefer discard_transcript(move state)
+    if finish.len != 128 { fail .BadLength }
+    let remote_static = point(decrypt_hash(mut state, finish[..48])?)?
+    mix_dh(mut state, eph, remote_static)?
+    read_identity(mut state, expected, finish[48..])?
+    split_keys(move state, false)
+}
+
+pub fn Completion.take_keys(move result: Completion) -> SessionKeys {
+    let Completion { keys, finish: _ } = result
+    keys
+}
+
+pub fn Completion.wipe(move result: Completion) {
+    let keys = Completion.take_keys(move result)
+    SessionKeys.wipe(move keys)
+}

@@ -1,0 +1,82 @@
+namespace bloodchat.crypto;
+
+/// Adds ML-KEM to the development service. Entropy is supplied by the host.
+pub layer Crypto.Hybrid = { KemBackend.Live, Crypto.WithKem }
+
+pub layer Crypto.WithKem: Crypto needs { Crypto, KemBackend } {
+    fn x_public(key: SecretKey) -> [u8; 32] {
+        Crypto.x_public(key)
+    }
+
+    fn sign_public(key: SecretKey) -> [u8; 32] {
+        Crypto.sign_public(key)
+    }
+
+    fn noise_mix(mut ck: SecretKey, mut cipher: SecretKey, input: SecretKey) {
+        Crypto.noise_mix(mut ck, mut cipher, input)
+    }
+
+    fn noise_split(mut ck: SecretKey, mut cipher: SecretKey) {
+        Crypto.noise_split(mut ck, mut cipher)
+    }
+
+    fn hybrid(ck: SecretKey, dh: SecretKey, kem: SecretKey) -> SecretKey {
+        Crypto.hybrid(ck, dh, kem)
+    }
+
+    fn random_bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        Crypto.random_bytes(n)?
+    }
+
+    fn x25519(key: SecretKey, peer: [u8; 32]) -> SecretKey fails { std.crypto.X25519Error } {
+        Crypto.x25519(key, peer)?
+    }
+
+    fn mlkem768_keygen() -> KemKeyPair fails { KemError } {
+        let coins = Crypto.random_bytes(64) catch { _ => fail .Unavailable }
+        defer coins.zeroize()
+        generate_kem(coins)?
+    }
+
+    fn mlkem768_encap(public_key: [u8; 1184]) -> Encapsulation fails { KemError } {
+        let coins = Crypto.random_bytes(32) catch { _ => fail .Unavailable }
+        defer coins.zeroize()
+        encapsulate(public_key, coins)?
+    }
+
+    fn mlkem768_decap(secret: KemSecret, ciphertext: [u8; 1088]) -> SecretKey fails { KemError } {
+        decapsulate(secret, ciphertext)?
+    }
+
+    fn sign(key: SecretKey, message: [u8]) -> [u8; 64] {
+        Crypto.sign(key, message)
+    }
+
+    fn verify(public_key: [u8; 32], message: [u8], signature: [u8]) -> bool {
+        Crypto.verify(public_key, message, signature)
+    }
+
+    fn aead_seal(key: SecretKey, nonce: [u8; 12], aad: [u8], data: [u8]) -> Vec<u8> fails { std.crypto.AeadSealError } {
+        Crypto.aead_seal(key, nonce, aad, data)?
+    }
+
+    fn aead_open(key: SecretKey, nonce: [u8; 12], aad: [u8], data: [u8]) -> Vec<u8> fails { std.crypto.AeadOpenError } {
+        Crypto.aead_open(key, nonce, aad, data)?
+    }
+
+    fn blake2s(data: [u8]) -> [u8; 32] {
+        Crypto.blake2s(data)
+    }
+
+    fn blake2b(data: [u8]) -> Vec<u8> fails { std.crypto.Blake2bError } {
+        Crypto.blake2b(data)?
+    }
+
+    fn hkdf(salt: [u8], ikm: [u8], info: [u8]) -> SecretKey {
+        Crypto.hkdf(salt, ikm, info)
+    }
+
+    fn argon2id(password: [u8], salt: [u8], mem_kib: u32, iterations: u32, lanes: u32) -> SecretKey fails { std.crypto.Argon2Error } {
+        Crypto.argon2id(password, salt, mem_kib, iterations, lanes)?
+    }
+}
