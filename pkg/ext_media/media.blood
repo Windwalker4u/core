@@ -1,0 +1,413 @@
+namespace bloodchat.ext_media;
+
+pub const PROTOCOL_ID: str = "bc/media/1";
+pub const MAX_CODEC_NAME_LEN: u64 = 32;
+pub const MAX_JITTER_PACKETS: u64 = 128;
+
+@derive(Copy, std.Eq)
+pub enum MediaError {
+    InvalidPacket,
+    InvalidControl,
+    VideoDisabledInI2pMode,
+    TransportFailed,
+    TooLarge,
+}
+
+/// Transport profile for `ext-media`.
+/// `DirectLanHd` is strictly explicit opt-in and never enabled silently in I2P mode.
+@derive(Copy, std.Eq)
+pub enum MediaTransportProfile {
+    I2pRelayVoice,
+    DirectLanHd,
+}
+
+@derive(Copy, std.Eq)
+pub enum MediaKind {
+    Audio,
+    Video,
+}
+
+/// Unreliable encrypted media datagram packet (no head-of-line blocking).
+pub struct MediaPacket {
+    pub kind: MediaKind,
+    pub seq: u32,
+    pub timestamp_ms: u32,
+    pub sframe_payload: Vec<u8>,
+}
+
+priv fn push_u16_be_m(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8) & 0xFFu16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be_m(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn read_u16_be_m(raw: [u8], pos: u64) -> u16 fails { MediaError } {
+    if pos + 2 > raw.len { fail .InvalidPacket }
+    (raw[pos].to_u16() << 8) | raw[pos + 1].to_u16()
+}
+
+priv fn read_u32_be_m(raw: [u8], pos: u64) -> u32 fails { MediaError } {
+    if pos + 4 > raw.len { fail .InvalidPacket }
+    (raw[pos].to_u32() << 24)
+        | (raw[pos + 1].to_u32() << 16)
+        | (raw[pos + 2].to_u32() << 8)
+        | raw[pos + 3].to_u32()
+}
+
+pub fn encode_media_packet(pkt: MediaPacket) -> Vec<u8> fails { MediaError } {
+    if pkt.sframe_payload.len() > SFRAME_MAX_FRAME_LEN { fail .TooLarge }
+    let out = std.bytes.Bytes.with_capacity(14 + pkt.sframe_payload.len())
+    out.push_str("BCMD")
+    out.push_byte(1u8)
+    out.push_byte(match pkt.kind { .Audio => 1u8, .Video => 2u8 })
+    push_u32_be_m(mut out, pkt.seq)
+    push_u32_be_m(mut out, pkt.timestamp_ms)
+    out.push_bytes(pkt.sframe_payload)
+    out.into_vec()
+}
+
+pub fn decode_media_packet(raw: [u8]) -> MediaPacket fails { MediaError } {
+    if raw.len < 15 { fail .InvalidPacket }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'M' || raw[3] != 'D' || raw[4] != 1u8 {
+        fail .InvalidPacket
+    }
+    let kind = if raw[5] == 1u8 {
+        MediaKind.Audio
+    } else if raw[5] == 2u8 {
+        MediaKind.Video
+    } else {
+        fail .InvalidPacket
+    }
+    let seq = read_u32_be_m(raw, 6)?
+    let timestamp_ms = read_u32_be_m(raw, 10)?
+    let plen = raw.len - 14
+    if plen > SFRAME_MAX_FRAME_LEN { fail .TooLarge }
+    let pbuf = std.bytes.Bytes.with_capacity(plen)
+    pbuf.push_bytes(raw[14..raw.len])
+    MediaPacket {
+        kind,
+        seq,
+        timestamp_ms,
+        sframe_payload: pbuf.into_vec(),
+    }
+}
+
+/// Reliable call-control stream messages (mute, codec negotiation, mid-call key rotation).
+pub enum MediaControlMessage {
+    CodecNegotiate { audio_codec: str, video_codec: str, sample_rate_hz: u32, max_bitrate_kbps: u32 },
+    SetMute { audio_muted: bool, video_muted: bool },
+    KeyRotate { new_epoch: u32, revoked_slot: u16 },
+}
+
+pub fn encode_control(msg: MediaControlMessage) -> Vec<u8> fails { MediaError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("BCMC")
+    out.push_byte(1u8)
+    match msg {
+        .CodecNegotiate { audio_codec, video_codec, sample_rate_hz, max_bitrate_kbps } => {
+            if audio_codec.len() > MAX_CODEC_NAME_LEN || video_codec.len() > MAX_CODEC_NAME_LEN {
+                fail .TooLarge
+            }
+            out.push_byte(1u8)
+            push_u16_be_m(mut out, audio_codec.len().to_u16())
+            out.push_str(audio_codec)
+            push_u16_be_m(mut out, video_codec.len().to_u16())
+            out.push_str(video_codec)
+            push_u32_be_m(mut out, sample_rate_hz)
+            push_u32_be_m(mut out, max_bitrate_kbps)
+        }
+        .SetMute { audio_muted, video_muted } => {
+            out.push_byte(2u8)
+            out.push_byte(if audio_muted { 1u8 } else { 0u8 })
+            out.push_byte(if video_muted { 1u8 } else { 0u8 })
+        }
+        .KeyRotate { new_epoch, revoked_slot } => {
+            out.push_byte(3u8)
+            push_u32_be_m(mut out, new_epoch)
+            push_u16_be_m(mut out, revoked_slot)
+        }
+    }
+    out.into_vec()
+}
+
+pub fn decode_control(raw: [u8]) -> MediaControlMessage fails { MediaError } {
+    if raw.len < 7 { fail .InvalidControl }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'M' || raw[3] != 'C' || raw[4] != 1u8 {
+        fail .InvalidControl
+    }
+    let tag = raw[5]
+    if tag == 1u8 {
+        let alen = read_u16_be_m(raw, 6)?.to_u64()
+        if alen > MAX_CODEC_NAME_LEN || 8 + alen + 2 > raw.len { fail .InvalidControl }
+        let audio_codec = std.text.from_utf8_slice(raw[8..(8 + alen)]) catch {
+            std.Malformed { .. } => fail .InvalidControl
+        }
+        let pos = 8 + alen
+        let vlen = read_u16_be_m(raw, pos)?.to_u64()
+        if vlen > MAX_CODEC_NAME_LEN || pos + 2 + vlen + 8 != raw.len { fail .InvalidControl }
+        let video_codec = std.text.from_utf8_slice(raw[(pos + 2)..(pos + 2 + vlen)]) catch {
+            std.Malformed { .. } => fail .InvalidControl
+        }
+        let p2 = pos + 2 + vlen
+        let sample_rate_hz = read_u32_be_m(raw, p2)?
+        let max_bitrate_kbps = read_u32_be_m(raw, p2 + 4)?
+        return .CodecNegotiate { audio_codec, video_codec, sample_rate_hz, max_bitrate_kbps }
+    }
+    if tag == 2u8 {
+        if raw.len != 8 { fail .InvalidControl }
+        if raw[6] > 1u8 || raw[7] > 1u8 { fail .InvalidControl }
+        return .SetMute { audio_muted: raw[6] == 1u8, video_muted: raw[7] == 1u8 }
+    }
+    if tag == 3u8 {
+        if raw.len != 12 { fail .InvalidControl }
+        let new_epoch = read_u32_be_m(raw, 6)?
+        let revoked_slot = read_u16_be_m(raw, 10)?
+        return .KeyRotate { new_epoch, revoked_slot }
+    }
+    fail .InvalidControl
+}
+
+/// Adaptive jitter buffer tuned for `<100 ms` Direct LAN HD vs. `300-1000 ms` I2P relay voice.
+/// Reorders out-of-order datagrams and drops late/duplicate packets without head-of-line blocking.
+pub struct AdaptiveJitterBuffer {
+    pub profile: MediaTransportProfile,
+    pub min_delay_ms: u32,
+    pub max_delay_ms: u32,
+    pub target_delay_ms: u32,
+    pub ewma_jitter_ms: u32,
+    priv last_arrival_ms: Option<u32>,
+    priv last_transit_diff: i64,
+    pub next_playout_seq: u32,
+    pub has_started: bool,
+    pub dropped_late: u64,
+    pub dropped_duplicates: u64,
+    priv slots: Vec<MediaPacket>,
+}
+
+pub fn AdaptiveJitterBuffer.for_profile(profile: MediaTransportProfile) -> AdaptiveJitterBuffer {
+    match profile {
+        .DirectLanHd => AdaptiveJitterBuffer {
+            profile,
+            min_delay_ms: 20,
+            max_delay_ms: 90,
+            target_delay_ms: 30,
+            ewma_jitter_ms: 0,
+            last_arrival_ms: .None,
+            last_transit_diff: 0,
+            next_playout_seq: 0,
+            has_started: false,
+            dropped_late: 0,
+            dropped_duplicates: 0,
+            slots: [],
+        }
+        .I2pRelayVoice => AdaptiveJitterBuffer {
+            profile,
+            min_delay_ms: 200,
+            max_delay_ms: 1000,
+            target_delay_ms: 350,
+            ewma_jitter_ms: 0,
+            last_arrival_ms: .None,
+            last_transit_diff: 0,
+            next_playout_seq: 0,
+            has_started: false,
+            dropped_late: 0,
+            dropped_duplicates: 0,
+            slots: [],
+        }
+    }
+}
+
+pub fn AdaptiveJitterBuffer.buffered_len(jb: AdaptiveJitterBuffer) -> u64 {
+    jb.slots.len()
+}
+
+/// Inserts an incoming datagram at `arrival_ms`, adapting `target_delay_ms` from EWMA jitter.
+/// Drops late or duplicate packets without stalling newer frames.
+pub fn AdaptiveJitterBuffer.push(mut jb: AdaptiveJitterBuffer, move pkt: MediaPacket, arrival_ms: u32) -> bool {
+    if jb.has_started && pkt.seq < jb.next_playout_seq {
+        jb.dropped_late += 1
+        return false
+    }
+    for i in 0..jb.slots.len() {
+        if jb.slots[i].seq == pkt.seq {
+            jb.dropped_duplicates += 1
+            return false
+        }
+    }
+    // Update EWMA inter-arrival jitter estimate (RFC 3550 style)
+    let transit: i64 = arrival_ms.to_i64() - pkt.timestamp_ms.to_i64()
+    if jb.last_arrival_ms is .Some(_) {
+        let diff = transit - jb.last_transit_diff
+        let abs_diff: u32 = (if diff < 0 { -diff } else { diff }).to_u32()
+        jb.ewma_jitter_ms = (jb.ewma_jitter_ms * 15 + abs_diff) / 16
+        let desired = jb.min_delay_ms + jb.ewma_jitter_ms * 2
+        jb.target_delay_ms = if desired < jb.min_delay_ms {
+            jb.min_delay_ms
+        } else if desired > jb.max_delay_ms {
+            jb.max_delay_ms
+        } else {
+            desired
+        }
+    }
+    jb.last_arrival_ms = .Some(arrival_ms)
+    jb.last_transit_diff = transit
+
+    if jb.slots.len() >= MAX_JITTER_PACKETS {
+        // Evict oldest sequence to keep buffer bounded
+        let min_idx: u64 = 0
+        for i in 1..jb.slots.len() {
+            if jb.slots[i].seq < jb.slots[min_idx].seq { min_idx = i }
+        }
+        let next_slots: Vec<MediaPacket> = []
+        for i in 0..jb.slots.len() {
+            if i != min_idx {
+                let s = jb.slots[i]
+                next_slots.push(MediaPacket {
+                    kind: s.kind,
+                    seq: s.seq,
+                    timestamp_ms: s.timestamp_ms,
+                    sframe_payload: s.sframe_payload.clone(),
+                })
+            }
+        }
+        jb.slots = next_slots
+        jb.dropped_late += 1
+    }
+    jb.slots.push(move pkt)
+    true
+}
+
+/// Pops the next packet in sequence order, skipping over lost sequence gaps so a lost
+/// datagram never causes head-of-line blocking for newer media frames.
+pub fn AdaptiveJitterBuffer.pop_next(mut jb: AdaptiveJitterBuffer) -> Option<MediaPacket> {
+    if jb.slots.is_empty() { return .None }
+    let best_idx: u64 = 0
+    for i in 1..jb.slots.len() {
+        if jb.slots[i].seq < jb.slots[best_idx].seq {
+            best_idx = i
+        }
+    }
+    let chosen = jb.slots[best_idx]
+    let out = MediaPacket {
+        kind: chosen.kind,
+        seq: chosen.seq,
+        timestamp_ms: chosen.timestamp_ms,
+        sframe_payload: chosen.sframe_payload.clone(),
+    }
+    let next_slots: Vec<MediaPacket> = []
+    for i in 0..jb.slots.len() {
+        if i != best_idx {
+            let s = jb.slots[i]
+            next_slots.push(MediaPacket {
+                kind: s.kind,
+                seq: s.seq,
+                timestamp_ms: s.timestamp_ms,
+                sframe_payload: s.sframe_payload.clone(),
+            })
+        }
+    }
+    jb.slots = next_slots
+    jb.has_started = true
+    jb.next_playout_seq = out.seq + 1
+    .Some(out)
+}
+
+/// Sends an encrypted SFrame media packet over `service Transport.send_datagram`.
+/// Enforces that video packets are refused in `I2pRelayVoice` mode (HD video requires explicit `DirectLanHd`).
+pub fn send_media_datagram(
+    profile: MediaTransportProfile,
+    peer: bloodchat.core.PeerAddr,
+    pkt: MediaPacket,
+) needs { bloodchat.core.Transport } fails { MediaError } {
+    if profile == .I2pRelayVoice && pkt.kind == .Video {
+        fail .VideoDisabledInI2pMode
+    }
+    let wire = encode_media_packet(pkt)?
+    bloodchat.core.Transport.send_datagram(peer, wire) catch {
+        _ => fail .TransportFailed
+    }
+}
+
+/// Media extension (`bc/media/1`) managing reliable call-control state and unreliable datagram playout.
+pub struct MediaExtension {
+    pub profile: MediaTransportProfile,
+    pub audio_codec: str,
+    pub video_codec: str,
+    pub sample_rate_hz: u32,
+    pub max_bitrate_kbps: u32,
+    pub audio_muted: bool,
+    pub video_muted: bool,
+    pub active_epoch: u32,
+    pub jitter: AdaptiveJitterBuffer,
+    pub now_ms: u32,
+    pub control_events: u64,
+}
+
+pub fn MediaExtension.new(profile: MediaTransportProfile) -> MediaExtension {
+    let (vcodec, kbps) = match profile {
+        .DirectLanHd => ("av1", 2500u32)
+        .I2pRelayVoice => ("none", 16u32)
+    }
+    MediaExtension {
+        profile,
+        audio_codec: "opus",
+        video_codec: vcodec,
+        sample_rate_hz: 16000,
+        max_bitrate_kbps: kbps,
+        audio_muted: false,
+        video_muted: profile == .I2pRelayVoice,
+        active_epoch: 1,
+        jitter: AdaptiveJitterBuffer.for_profile(profile),
+        now_ms: 0,
+        control_events: 0,
+    }
+}
+
+pub fn MediaExtension.apply_control(mut ext: MediaExtension, msg: MediaControlMessage) {
+    ext.control_events += 1
+    match msg {
+        .CodecNegotiate { audio_codec, video_codec, sample_rate_hz, max_bitrate_kbps } => {
+            ext.audio_codec = audio_codec.clone()
+            ext.video_codec = if ext.profile == .I2pRelayVoice { "none" } else { video_codec.clone() }
+            ext.sample_rate_hz = sample_rate_hz
+            ext.max_bitrate_kbps = max_bitrate_kbps
+        }
+        .SetMute { audio_muted, video_muted } => {
+            ext.audio_muted = audio_muted
+            ext.video_muted = if ext.profile == .I2pRelayVoice { true } else { video_muted }
+        }
+        .KeyRotate { new_epoch, revoked_slot: _ } => {
+            if new_epoch > ext.active_epoch {
+                ext.active_epoch = new_epoch
+            }
+        }
+    }
+}
+
+impl bloodchat.core.Extension for MediaExtension {
+    fn protocol_id(_ext: Self) -> str { PROTOCOL_ID }
+    fn on_peer_connected(mut _ext: Self, _peer: bloodchat.core.NodeId) {}
+    fn on_stream_open(mut _ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId) {}
+
+    fn on_stream_data(mut ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, data: [u8]) {
+        if (try decode_control(data)) is .Ok(msg) {
+            ext.apply_control(msg)
+        }
+    }
+
+    fn on_datagram(mut ext: Self, _peer: bloodchat.core.NodeId, data: [u8]) {
+        if (try decode_media_packet(data)) is .Ok(pkt) {
+            let _ = ext.jitter.push(move pkt, ext.now_ms)
+        }
+    }
+
+    fn on_tick(mut ext: Self, now_ns: u64) {
+        ext.now_ms = (now_ns / 1000000).to_u32()
+    }
+}

@@ -1,0 +1,107 @@
+namespace bloodchat.ext_media;
+
+priv fn assert_header_vector(kid: u64, ctr: u64, expected: [u8]) fails { SFrameError } {
+    let encoded = encode_sframe_header(SFrameHeader { kid, ctr })
+    assert std.bytes.eq(encoded, expected)
+    let (decoded, hlen) = decode_sframe_header(expected)?
+    assert hlen == expected.len
+    assert decoded.kid == kid
+    assert decoded.ctr == ctr
+}
+
+test "RFC 9605 Appendix C.1 header encoding and decoding test vectors" {
+    // Official RFC 9605 Appendix C.1 header test vectors
+    assert_header_vector(0u64, 0u64, [0x00u8])?
+    assert_header_vector(0u64, 1u64, [0x01u8])?
+    assert_header_vector(0u64, 7u64, [0x07u8])?
+    assert_header_vector(0u64, 0xFFu64, [0x08u8, 0xFFu8])?
+    assert_header_vector(0u64, 0x0100u64, [0x09u8, 0x01u8, 0x00u8])?
+    assert_header_vector(0u64, 0xFFFFu64, [0x09u8, 0xFFu8, 0xFFu8])?
+    assert_header_vector(0u64, 0x010000u64, [0x0Au8, 0x01u8, 0x00u8, 0x00u8])?
+    assert_header_vector(0u64, 0xFFFFFFu64, [0x0Au8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_header_vector(0u64, 0x01000000u64, [0x0Bu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])?
+    assert_header_vector(0u64, 0xFFFFFFFFu64, [0x0Bu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_header_vector(0u64, 0x0100000000u64, [0x0Cu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+    assert_header_vector(0u64, 0xFFFFFFFFFFu64, [0x0Cu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_header_vector(0u64, 0x010000000000u64, [0x0Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+    assert_header_vector(0u64, 0xFFFFFFFFFFFFu64, [0x0Du8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_header_vector(0u64, 0x01000000000000u64, [0x0Eu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+    assert_header_vector(0u64, 0xFFFFFFFFFFFFFFu64, [0x0Eu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_header_vector(0u64, 0x0100000000000000u64, [0x0Fu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+    assert_header_vector(0u64, 0xFFFFFFFFFFFFFFFFu64, [0x0Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    assert_header_vector(1u64, 0u64, [0x10u8])?
+    assert_header_vector(7u64, 7u64, [0x77u8])?
+    // Extended KID (X=1) + inline/extended CTR
+    assert_header_vector(0xFFu64, 0u64, [0x80u8, 0xFFu8])?
+    assert_header_vector(0x0100u64, 0x0100u64, [0x99u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8])?
+
+    // Truncated header is rejected
+    assert (try decode_sframe_header([0x09u8, 0x01u8])) is .Err(.InvalidHeader)
+    assert (try decode_sframe_header([])) is .Err(.InvalidHeader)
+}
+
+test "SFrame derives keys from PQ GroupCipher epoch and rejects revoked epochs, replays, and tampering" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let epoch1_secret = [0x11u8; 32]
+        let epoch2_secret = [0x22u8; 32]
+
+        let alice = SFrameSession.new("media-room", 1, 1, epoch1_secret)
+        let bob = SFrameSession.new("media-room", 1, 2, epoch1_secret)
+
+        // Epoch 1: Alice seals an Opus audio frame and Bob opens it cleanly
+        let f1 = alice.seal("opus-frame-1", "audio/opus") catch {
+            e => { SFrameSession.wipe(move alice); SFrameSession.wipe(move bob); fail e }
+        }
+        let open_res = try {
+            let (hdr1, plain1) = bob.open_from_peer(1, epoch1_secret, f1, "audio/opus")?
+            assert hdr1.ctr == 0
+            assert std.bytes.eq(plain1, "opus-frame-1")
+
+            // Replayed frame with ctr=0 is rejected
+            assert (try bob.open_from_peer(1, epoch1_secret, f1, "audio/opus")) is .Err(.ReplayDetected)
+
+            // Wrong metadata AAD fails AEAD auth
+            let f2 = alice.seal("opus-frame-2", "audio/opus")?
+            assert (try bob.open_from_peer(1, epoch1_secret, f2, "video/av1")) is .Err(.AuthFailed)
+        }
+        if open_res is .Err(e) {
+            SFrameSession.wipe(move alice)
+            SFrameSession.wipe(move bob)
+            fail e
+        }
+
+        // Mid-call revocation -> rotate both active peers to epoch 2
+        let alice2 = SFrameSession.rotate_epoch(move alice, 2, epoch2_secret)
+        defer SFrameSession.wipe(move alice2)
+        let bob2 = SFrameSession.rotate_epoch(move bob, 2, epoch2_secret)
+        defer SFrameSession.wipe(move bob2)
+
+        // Old epoch-1 frame is rejected as RevokedEpoch!
+        assert (try bob2.open_from_peer(1, epoch2_secret, f1, "audio/opus")) is .Err(.RevokedEpoch)
+
+        // Epoch-2 frame decrypts cleanly for active Bob
+        let f3 = alice2.seal("opus-epoch-2", "audio/opus")?
+        let (hdr3, plain3) = bob2.open_from_peer(1, epoch2_secret, f3, "audio/opus")?
+        assert kid_epoch(hdr3.kid) == 2
+        assert std.bytes.eq(plain3, "opus-epoch-2")
+
+        // Excluded peer holding only epoch-1 secret fails AEAD auth even if they manually derive key
+        let stale_key = SFrameKey.derive_from_group("media-room", 2, 1, epoch1_secret)
+        defer SFrameKey.wipe(move stale_key)
+        assert (try stale_key.open_frame(f3, "audio/opus")) is .Err(.AuthFailed)
+    }
+}
+
+test "SFrame header decoder fuzzing with std.Tape never panics" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.pick(64)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..len {
+        buf.push_byte(t.draw<u8>())
+    }
+    let res = try decode_sframe_header(buf.view_of())
+    assert res is .Ok(_) || res is .Err(_)
+}
