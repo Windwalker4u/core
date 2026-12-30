@@ -1,6 +1,11 @@
 # BloodChat Core — Open-Source Post-Quantum Encrypted P2P Chat & I2P Messaging Engine
 
-[![BloodChat Development: activity on Colnera](https://colnera.com/embed/projects/01a2be5d-f0a8-798d-bd04-4191762e415c/card.png?theme=dark&accent=e93c07&bg=transparent)](https://colnera.com/explore/bloodchat-core)
+<a href="https://colnera.com/explore/bloodchat-core">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://colnera.com/embed/projects/01a2be5d-f0a8-798d-bd04-4191762e415c/card.png?theme=dark&amp;accent=ff0000&amp;bg=transparent">
+    <img alt="BloodChat Development: activity on Colnera" src="https://colnera.com/embed/projects/01a2be5d-f0a8-798d-bd04-4191762e415c/card.png?theme=light&amp;accent=ff0000&amp;bg=transparent" width="440">
+  </picture>
+</a>
 
 [![Framework Docs](https://img.shields.io/badge/Docs-bloodchat.github.io-dc2626?style=for-the-badge&logo=bookstack&logoColor=white)](https://bloodchat.github.io/docs.html) [![Blood v0.0.28+](https://img.shields.io/badge/Blood-v0.0.28%2B-18181b?style=for-the-badge)](https://github.com/anomalyco/blood) [![Hybrid PQ X25519MLKEM768](https://img.shields.io/badge/Hybrid_PQ-X25519MLKEM768_(FIPS_203)-b91c1c?style=for-the-badge)](WHITEPAPER.md) [![OpenSSL 3.5+ FFI](https://img.shields.io/badge/Prod_Crypto-OpenSSL_3.5%2B_FFI-18181b?style=for-the-badge)](WHITEPAPER.md) [![I2P SAMv3.3](https://img.shields.io/badge/Blind_Relay-I2P_SAMv3.3-18181b?style=for-the-badge)](https://geti2p.net/)
 
