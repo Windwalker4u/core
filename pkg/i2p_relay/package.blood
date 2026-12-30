@@ -1,0 +1,4 @@
+Package {
+    name: "bloodchat.i2p_relay"
+    caps: []
+}

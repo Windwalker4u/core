@@ -1,0 +1,37 @@
+namespace bloodchat.core;
+
+test "store replaces values and distinguishes missing from empty" {
+    provide { MemStore } {
+        assert !Store.delete("a")
+        assert (try Store.get("a")) is .Err(_)
+        Store.put("a", std.bytes.of_str("first"))
+        Store.put("b", Vec.new<u8>())
+        assert std.bytes.eq(Store.get("a")?, "first")
+        Store.put("a", std.bytes.of_str("last"))
+        assert std.bytes.eq(Store.get("a")?, "last")
+        assert Store.delete("a")
+        assert (try Store.get("a")) is .Err(_)
+        assert Store.get("b")?.len() == 0
+    }
+    provide { MemStore } { assert (try Store.get("b")) is .Err(_) }
+}
+
+test "accept only canonical base32 destinations" {
+    let prefix = std.text.repeat("a", 51)
+    let addr = "${prefix}q.b32.i2p"
+    assert PeerAddr.parse(addr)?.as_str() == addr
+    assert (try PeerAddr.parse("${prefix}a.b32.i2p")) is .Ok(_)
+    assert (try PeerAddr.parse("${prefix}b.b32.i2p")) is .Err(_)
+    assert (try PeerAddr.parse("${prefix}.b32.i2p")) is .Err(_)
+    assert (try PeerAddr.parse("0${prefix}.b32.i2p")) is .Err(_)
+    assert (try PeerAddr.parse("${prefix}a.b32.net")) is .Err(_)
+}
+
+test "base32 alphabet at arbitrary positions" (seed: u64, mut t: std.Tape) {
+    let pos = t.pick(51)
+    let left = std.text.repeat("2", pos)
+    let right = std.text.repeat("z", 50 - pos)
+    let digit = if seed % 2 == 0 { "7" } else { "a" }
+    assert (try PeerAddr.parse("$left$digit${right}q.b32.i2p")) is .Ok(_)
+    assert (try PeerAddr.parse("${left}8${right}q.b32.i2p")) is .Err(_)
+}
