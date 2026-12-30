@@ -1,6 +1,6 @@
 # BloodChat Core
 
-[![BloodChat Development: activity on Colnera](https://colnera.com/embed/projects/01a2be5d-f0a8-798d-bd04-4191762e415c/card.png?theme=light&accent=e93c07)](https://colnera.com/explore/bloodchat-core)
+[![BloodChat Development: activity on Colnera](https://colnera.com/embed/projects/01a2be5d-f0a8-798d-bd04-4191762e415c/card.png?theme=dark&accent=e93c07&bg=transparent)](https://colnera.com/explore/bloodchat-core)
 
 [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25%2B-18181b?style=for-the-badge)](https://github.com/anomalyco/blood) [![Hybrid PQ](https://img.shields.io/badge/PQ_KEM-X25519_%2B_ML--KEM--768-b91c1c?style=for-the-badge)](WHITEPAPER.md)
 
