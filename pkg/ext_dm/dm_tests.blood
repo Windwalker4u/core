@@ -174,6 +174,8 @@ test "restored identities complete Hybrid PQNoise_XX handshake and exchange bidi
         bloodchat.crypto.Crypto.Hybrid,
         bloodchat.core.MemStore,
         LoopbackSamRouterNet(sam_st),
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
         PipeDirect(pipe),
         bloodchat.i2p_relay.SamRelayBackend(
             bloodchat.i2p_relay.SamEndpoint.default_local(),
@@ -359,6 +361,8 @@ test "direct messaging falls back to a live local loopback SAMv3.3 router over r
     provide {
         std.sys.Env.Snapshot,
         std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
         std.tasks.PoolTasks,
         std.sys.Random.Live,
         bloodchat.crypto.NativeKem,
@@ -558,6 +562,8 @@ test "DmSession.send_message closes opened stream on send failure and cleans up 
         bloodchat.crypto.Crypto.PureBlood,
         bloodchat.crypto.Crypto.Hybrid,
         LoopbackSamRouterNet(sam_st),
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
         FlakySendTransport(flaky),
     } {
         let alice_id = bloodchat.ext_identity.IdentityRecord.generate_with_sam(true, bloodchat.i2p_relay.SamEndpoint.default_local())?
@@ -611,6 +617,8 @@ test "live local i2pd two-peer direct-then-relay fallback when SAM is listening 
     provide {
         std.sys.Env.Snapshot,
         std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
         std.tasks.PoolTasks,
         std.sys.Random.Live,
         bloodchat.crypto.NativeKem,

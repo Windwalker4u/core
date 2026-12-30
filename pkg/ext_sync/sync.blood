@@ -427,33 +427,15 @@ pub fn ingest_event_db(
     db.put(wm_key, encode_u64(ev.seq))?
 }
 
-/// Verifies `ev`'s Ed25519 signature against `author_pub`, checks monotonic `(author, seq)`,
-/// and persists to `service Store`.
-pub fn ingest_event(
-    ev: SyncEvent,
-    author_pub: bloodchat.ext_identity.PublicIdentity,
-) needs { bloodchat.crypto.Crypto, bloodchat.core.Store } fails { SyncError } {
-    if !verify_event(ev, author_pub) { fail .InvalidSignature }
-    if ev.seq == 0 { fail .ReplayDetected }
-    let wm_key = watermark_key(ev.author)
-    let highest: u64 = match try bloodchat.core.Store.get(wm_key) {
-        .Ok(bytes) => {
-            if bytes.len() != 8 { fail .StoreCorrupt }
-            read_u64_be(bytes, 0)?
-        }
-        .Err(_) => 0
-    }
-    if ev.seq <= highest {
-        fail .ReplayDetected
-    }
-    bloodchat.core.Store.put(event_key(ev.author, ev.seq), encode_event(ev))
-    bloodchat.core.Store.put(wm_key, encode_u64(ev.seq))
-}
-
-/// Reads a previously ingested event from `service Store`.
-pub fn load_event(author: bloodchat.core.NodeId, seq: u64) -> SyncEvent needs { bloodchat.core.Store } fails { SyncError } {
-    let raw = bloodchat.core.Store.get(event_key(author, seq)) catch {
+/// Reads a previously ingested event from `EncryptedSqliteDb`.
+pub fn load_event_db(
+    mut db: EncryptedSqliteDb,
+    author: bloodchat.core.NodeId,
+    seq: u64,
+) -> SyncEvent needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    let raw = db.get(event_key(author, seq)) catch {
         std.NotFound {} => fail .InvalidEvent
+        e => fail e
     }
     decode_event(raw)?
 }
@@ -497,17 +479,6 @@ priv fn decode_outbox_index(raw: [u8]) -> (u64, Vec<u64>) fails { SyncError } {
     (next_id, ids)
 }
 
-priv fn sync_load_index(mut ext: SyncExtension) needs { bloodchat.core.Store } fails { SyncError } {
-    match try bloodchat.core.Store.get(OUTBOX_INDEX_KEY) {
-        .Ok(raw) => {
-            let (next_id, ids) = decode_outbox_index(raw)?
-            ext.next_outbox_id = next_id
-            ext.pending_ids = ids
-        }
-        .Err(_) => {}
-    }
-}
-
 priv fn sync_load_index_db(mut ext: SyncExtension, mut db: EncryptedSqliteDb) needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
     let raw = db.get(OUTBOX_INDEX_KEY) catch {
         std.NotFound {} => return
@@ -518,19 +489,25 @@ priv fn sync_load_index_db(mut ext: SyncExtension, mut db: EncryptedSqliteDb) ne
     ext.pending_ids = ids
 }
 
-priv fn sync_save_index(ext: SyncExtension) needs { bloodchat.core.Store } {
-    bloodchat.core.Store.put(OUTBOX_INDEX_KEY, encode_outbox_index(ext.next_outbox_id, ext.pending_ids))
-}
-
 priv fn sync_save_index_db(ext: SyncExtension, mut db: EncryptedSqliteDb) needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
     db.put(OUTBOX_INDEX_KEY, encode_outbox_index(ext.next_outbox_id, ext.pending_ids))?
 }
 
-/// Opens a `SyncExtension` and recovers any persisted queued outbound messages from `service Store`.
-pub fn SyncExtension.open() -> SyncExtension needs { bloodchat.core.Store } fails { SyncError } {
-    let ext = SyncExtension.new()
-    sync_load_index(mut ext)?
-    ext
+/// Sends encrypted ciphertext over `service Transport`, always closing the opened stream even
+/// if `send_stream` fails. Once `send_stream` succeeds, close errors do not trigger a duplicate resend.
+pub fn send_ciphertext_over_transport(
+    peer: bloodchat.core.PeerAddr,
+    ciphertext: [u8],
+) -> bool needs { bloodchat.core.Transport } {
+    let opened = try bloodchat.core.Transport.open_stream(peer)
+    let .Ok(sid) = opened else { return false }
+    let send_res = try bloodchat.core.Transport.send_stream(peer, sid, ciphertext)
+    let closed_ok = match try bloodchat.core.Transport.close_stream(peer, sid) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let _ = closed_ok
+    send_res is .Ok(_)
 }
 
 pub fn SyncExtension.update_warmup(mut ext: SyncExtension, state: bloodchat.ext_identity.RelayWarmupState) {
@@ -638,78 +615,6 @@ pub fn SyncExtension.enqueue_or_send_db(
     ext.pending_ids.push(id)
     sync_save_index_db(ext, mut db)?
     false
-}
-
-/// Queues an outbound payload in `service Store` or delivers it over `service Transport`.
-/// Always flushes queued messages first so new messages never jump ahead of queued ones.
-pub fn SyncExtension.enqueue_or_send(
-    mut ext: SyncExtension,
-    peer: bloodchat.core.PeerAddr,
-    payload: [u8],
-) -> bool needs { bloodchat.core.Store, bloodchat.core.Transport } fails { SyncError } {
-    sync_load_index(mut ext)?
-    if ext.relay_ready && !ext.pending_ids.is_empty() {
-        let _ = ext.flush_outbox()?
-    }
-    if ext.relay_ready && ext.pending_ids.is_empty() {
-        let sent = try {
-            let sid = bloodchat.core.Transport.open_stream(peer)?
-            let send_res = try bloodchat.core.Transport.send_stream(peer, sid, payload)
-            let close_res = try bloodchat.core.Transport.close_stream(peer, sid)
-            if send_res is .Err(e) { fail e }
-            if close_res is .Err(e) { fail e }
-            true
-        }
-        if sent is .Ok(_) {
-            return true
-        }
-    }
-    let id = ext.next_outbox_id
-    ext.next_outbox_id += 1
-    bloodchat.core.Store.put(outbox_key(id), encode_outbox(peer, payload))
-    ext.pending_ids.push(id)
-    sync_save_index(ext)
-    false
-}
-
-/// Flushes queued outbound messages once the relay/transport is ready, stopping at the first
-/// failure per peer so message order is preserved.
-pub fn SyncExtension.flush_outbox(
-    mut ext: SyncExtension,
-) -> u64 needs { bloodchat.core.Store, bloodchat.core.Transport } fails { SyncError } {
-    sync_load_index(mut ext)?
-    if !ext.relay_ready { return 0 }
-    let remaining: Vec<u64> = []
-    let blocked_peers: Vec<str> = []
-    let delivered: u64 = 0
-    for id in ext.pending_ids {
-        let key = outbox_key(id)
-        let raw = bloodchat.core.Store.get(key) catch { std.NotFound {} => continue }
-        let (peer, payload) = decode_outbox(raw)?
-        let pstr = peer.as_str()
-        if peer_in_list(blocked_peers, pstr) {
-            remaining.push(id)
-            continue
-        }
-        let ok = try {
-            let sid = bloodchat.core.Transport.open_stream(peer)?
-            let send_res = try bloodchat.core.Transport.send_stream(peer, sid, payload)
-            let close_res = try bloodchat.core.Transport.close_stream(peer, sid)
-            if send_res is .Err(e) { fail e }
-            if close_res is .Err(e) { fail e }
-            true
-        }
-        if ok is .Ok(_) {
-            let _ = bloodchat.core.Store.delete(key)
-            delivered += 1
-        } else {
-            blocked_peers.push(pstr)
-            remaining.push(id)
-        }
-    }
-    ext.pending_ids = remaining
-    sync_save_index(ext)
-    delivered
 }
 
 impl bloodchat.core.Extension for SyncExtension {

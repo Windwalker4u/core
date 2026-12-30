@@ -62,15 +62,20 @@ test "EncryptedStore encrypts values with unique nonces and rejects tampering or
     }
 }
 
-test "ingest_event verifies Ed25519 authorship, rejects forged high-seq events, and rejects replays" {
+test "ingest_event_db verifies Ed25519 authorship, sequence, and payload, rejects forged high-seq events, and rejects replays" {
     let storage_key = [0x33u8; 32]
+    let db_path = "/tmp/bloodchat-ext-sync-ingest-db.sqlite"
     provide {
+        std.sys.SystemFs,
         std.sys.Random.Live,
         DummyKemBackend,
         bloodchat.crypto.Crypto.PureBlood,
-        bloodchat.core.MemStore,
-        EncryptedStore(storage_key),
     } {
+        let _ = try std.sys.Fs.remove(db_path)
+        let k = storage_key
+        let db = EncryptedSqliteDb.open(db_path, mut k)?
+        defer EncryptedSqliteDb.close(move db)
+
         let alice = bloodchat.ext_identity.IdentityRecord.generate(false, "", [])?
         defer bloodchat.ext_identity.IdentityRecord.wipe(move alice)
         let bob = bloodchat.ext_identity.IdentityRecord.generate(false, "", [])?
@@ -85,24 +90,108 @@ test "ingest_event verifies Ed25519 authorship, rejects forged high-seq events, 
             payload: forged_by_bob.payload,
             signature: forged_by_bob.signature,
         }
-        assert (try ingest_event(forged, alice.public)) is .Err(.InvalidSignature)
+        assert (try ingest_event_db(mut db, forged, alice.public)) is .Err(.InvalidSignature)
 
-        // Genuine seq 1 from Alice still succeeds because forged event did not update state.
+        // Genuine seq 1 and seq 2 from Alice
         let ev1 = sign_event(alice, 1, std.bytes.of_str("msg-1"))?
         let ev2 = sign_event(alice, 2, std.bytes.of_str("msg-2"))?
         let ev0 = sign_event(alice, 0, std.bytes.of_str("zero"))?
-        assert (try ingest_event(ev0, alice.public)) is .Err(.ReplayDetected)
+        assert (try ingest_event_db(mut db, ev0, alice.public)) is .Err(.ReplayDetected)
 
-        ingest_event(ev1, alice.public)?
-        ingest_event(ev2, alice.public)?
+        // Tampering with `seq` MUST break Ed25519 signature verification
+        let bad_seq = SyncEvent {
+            author: ev1.author,
+            seq: 99,
+            payload: ev1.payload.clone(),
+            signature: ev1.signature,
+        }
+        assert !verify_event(bad_seq, alice.public)
+        assert (try ingest_event_db(mut db, bad_seq, alice.public)) is .Err(.InvalidSignature)
+
+        // Tampering with `payload` MUST break Ed25519 signature verification
+        let bad_payload = SyncEvent {
+            author: ev1.author,
+            seq: ev1.seq,
+            payload: std.bytes.of_str("msg-1-tampered"),
+            signature: ev1.signature,
+        }
+        assert !verify_event(bad_payload, alice.public)
+        assert (try ingest_event_db(mut db, bad_payload, alice.public)) is .Err(.InvalidSignature)
+
+        ingest_event_db(mut db, ev1, alice.public)?
+        ingest_event_db(mut db, ev2, alice.public)?
 
         // Duplicate and older signed events must be rejected as replays.
-        assert (try ingest_event(ev2, alice.public)) is .Err(.ReplayDetected)
-        assert (try ingest_event(ev1, alice.public)) is .Err(.ReplayDetected)
+        assert (try ingest_event_db(mut db, ev2, alice.public)) is .Err(.ReplayDetected)
+        assert (try ingest_event_db(mut db, ev1, alice.public)) is .Err(.ReplayDetected)
 
-        let loaded = load_event(alice.public.node_id, 2)?
+        let loaded = load_event_db(mut db, alice.public.node_id, 2)?
         assert loaded.seq == 2
         assert std.bytes.eq(loaded.payload, "msg-2")
+
+        let _ = try std.sys.Fs.remove(db_path)
+    }
+}
+
+@derive(Copy)
+priv struct StreamCloseStats {
+    opens: u64,
+    closes: u64,
+    fail_send: bool,
+}
+
+priv layer FlakySendTransport(st: std.sync.Shared<std.sync.Mutex<StreamCloseStats>>): bloodchat.core.Transport {
+    fn open_stream(_peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
+        let id = st.with_mutex(|mut s: StreamCloseStats| {
+            s.opens += 1
+            s.opens
+        })
+        bloodchat.core.StreamId { value: id }
+    }
+    fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, _data: [u8]) fails { bloodchat.core.TransportError } {
+        if st.with_mutex(|mut s: StreamCloseStats| { s.fail_send }) {
+            fail .Unreachable
+        }
+    }
+    fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {
+        st.with_mutex(|mut s: StreamCloseStats| { s.closes += 1 })
+    }
+    fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {}
+}
+
+test "sync transport helper closes opened stream when send_stream fails and cleans up on retry" {
+    let storage_key = [0x66u8; 32]
+    let peer = bloodchat.core.PeerAddr.parse("${std.text.repeat("e", 51)}q.b32.i2p")?
+    let local_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("f", 51)}q.b32.i2p")?
+    let db_path = "/tmp/bloodchat-ext-sync-stream-close.sqlite"
+    let st = std.sync.Shared.new_mutex(StreamCloseStats { opens: 0, closes: 0, fail_send: true })
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { std.sys.SystemFs, std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood, FlakySendTransport(st) } {
+        let _ = try std.sys.Fs.remove(db_path)
+        let k = storage_key
+        let db = EncryptedSqliteDb.open(db_path, mut k)?
+        defer EncryptedSqliteDb.close(move db)
+
+        let sync_ext = SyncExtension.new()
+        sync_ext.update_warmup(.Ready { addr: local_addr })
+
+        // First send fails in send_stream -> MUST still close the opened stream and queue the message.
+        assert !sync_ext.enqueue_or_send_db(mut db, peer, "retry-msg", |p: bloodchat.core.PeerAddr, d: [u8]| {
+            send_ciphertext_over_transport(p, d)
+        })?
+        assert st.with_mutex(|mut s: StreamCloseStats| { s.opens }) == 1
+        assert st.with_mutex(|mut s: StreamCloseStats| { s.closes }) == 1
+
+        // Recover transport and flush -> opens stream 2, succeeds, closes stream 2.
+        st.with_mutex(|mut s: StreamCloseStats| { s.fail_send = false })
+        assert sync_ext.flush_outbox_db(mut db, |p: bloodchat.core.PeerAddr, d: [u8]| {
+            send_ciphertext_over_transport(p, d)
+        })? == 1
+        assert st.with_mutex(|mut s: StreamCloseStats| { s.opens }) == 2
+        assert st.with_mutex(|mut s: StreamCloseStats| { s.closes }) == 2
+
+        let _ = try std.sys.Fs.remove(db_path)
     }
 }
 

@@ -259,7 +259,7 @@ pub fn IdentityRecord.generate(
 pub fn IdentityRecord.generate_with_sam(
     require_mlkem: bool,
     endpoint: bloodchat.i2p_relay.SamEndpoint,
-) -> IdentityRecord needs { bloodchat.crypto.Crypto, bloodchat.crypto.KemBackend, std.sys.Net } fails { IdentityError } {
+) -> IdentityRecord needs { bloodchat.crypto.Crypto, bloodchat.crypto.KemBackend, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { IdentityError } {
     let dest = bloodchat.i2p_relay.generate_destination(endpoint) catch {
         _ => fail .InvalidRelayAddr
     }

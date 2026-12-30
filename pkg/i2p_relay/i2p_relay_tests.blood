@@ -107,7 +107,7 @@ test "loopback enforcement rejects clearnet IPv4 and IPv6 endpoints including ge
 
     // generate_destination refuses non-loopback endpoint before touching std.sys.Net.
     let bad_ep = SamEndpoint { tcp: external_v4, udp: local.udp }
-    provide { std.sys.Net.Live } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         match try generate_destination(bad_ep) {
             .Err(e) => { assert e == .NonLoopbackAddress }
             .Ok(d) => { GeneratedDestination.wipe(move d); assert false }
@@ -361,7 +361,7 @@ test "SamSession opens PRIMARY, STREAM, DATAGRAM, accepts streams, hides private
     })
     defer std.sync.Shared.release_mutex(move st)
 
-    provide { MockSamNet(st) } {
+    provide { MockSamNet(st), std.sys.Poll.Live, std.sys.Clock.Live } {
         let session = SamSession.connect(SamEndpoint.default_local(), "bc-main", "TRANSIENT")?
         defer SamSession.close(move session)
         // Public destination comes from NAMING LOOKUP NAME=ME, never the private key.
@@ -492,11 +492,79 @@ test "SAM 3.1 stream-only router reports DatagramsUnavailable while SAM 3.3 enab
     })
     defer std.sync.Shared.release_mutex(move st31)
 
-    provide { MockSam31Net(st31) } {
+    provide { MockSam31Net(st31), std.sys.Poll.Live, std.sys.Clock.Live } {
         let s31 = SamSession.connect(SamEndpoint.default_local(), "bc-31", "TRANSIENT")?
         defer SamSession.close(move s31)
         assert !s31.has_datagram_subsession
         assert (try s31.send_datagram(peer, "dgram")) is .Err(.DatagramsUnavailable)
         assert (try s31.recv_datagram(1024)) is .Err(.DatagramsUnavailable)
+    }
+}
+
+test "SamSession.connect rejects non-loopback TCP and UDP endpoints before opening any socket" {
+    let st = std.sync.Shared.new_mutex(MockSamState {
+        next_fd: 10,
+        replies: Map.new(),
+        sent_tcp: [],
+        sent_udp: [],
+        inbound_udp: [],
+        connect_count: 0,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    let clearnet_v4 = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([8, 8, 8, 8]), port: 7656 }
+    let loopback_v4 = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 7656 }
+    let loopback_udp = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 7655 }
+    let clearnet_udp = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([1, 1, 1, 1]), port: 7655 }
+
+    provide { MockSamNet(st), std.sys.Poll.Live, std.sys.Clock.Live } {
+        // Non-loopback TCP endpoint must fail NonLoopbackAddress with 0 connect calls.
+        let bad_tcp = SamEndpoint { tcp: clearnet_v4, udp: loopback_udp }
+        match try SamSession.connect(bad_tcp, "bc-bad-tcp", "TRANSIENT") {
+            .Err(e) => { assert e == .NonLoopbackAddress }
+            .Ok(s) => { SamSession.close(move s); assert false }
+        }
+        assert st.with_mutex(|mut s: MockSamState| { s.connect_count }) == 0
+
+        // Non-loopback UDP endpoint must ALSO fail NonLoopbackAddress with 0 connect calls.
+        let bad_udp = SamEndpoint { tcp: loopback_v4, udp: clearnet_udp }
+        match try SamSession.connect(bad_udp, "bc-bad-udp", "TRANSIENT") {
+            .Err(e) => { assert e == .NonLoopbackAddress }
+            .Ok(s) => { SamSession.close(move s); assert false }
+        }
+        assert st.with_mutex(|mut s: MockSamState| { s.connect_count }) == 0
+    }
+}
+
+test "SamSession.connect_with_timeout fails with TimedOut instead of hanging when router does not reply" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listen_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { backlog: 4, reuse_addr: true, reuse_port: false, v6_only: .None })?
+        let port = std.sys.Net.local_port(listener) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let raw_listener = std.os.into_raw(move listener)
+
+        scope {
+            let silent_router = fork {
+                let lfd = std.os.from_raw(raw_listener)
+                defer std.sys.Net.close_quiet(move lfd)
+                // Accept the client connection and intentionally never reply to HELLO / SESSION CREATE.
+                if (try std.sys.Net.accept(lfd)) is .Ok(client_fd) {
+                    defer std.sys.Net.close_quiet(move client_fd)
+                    // Wait until client times out and closes.
+                    let scratch = std.bytes.Bytes.new()
+                    let _ = try std.sys.Net.recv_upto(client_fd, mut scratch, 256)
+                    let _ = try std.sys.Net.recv_upto(client_fd, mut scratch, 256)
+                }
+            }
+            let endpoint = SamEndpoint.loopback_v4(port, 17655)
+            // 150 ms read deadline -> must return TimedOut promptly, never hang.
+            match try SamSession.connect_with_timeout(endpoint, "bc-stall", "TRANSIENT", [], 150000000) {
+                .Err(e) => { assert e == .TimedOut }
+                .Ok(s) => { SamSession.close(move s); assert false }
+            }
+            let _ = std.tasks.Task.join(move silent_router)
+        }
     }
 }
