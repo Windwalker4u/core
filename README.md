@@ -53,7 +53,7 @@ Each package maps directly to the Colnera `sync_plan` milestones under [`specs/`
 | Transport AEAD | `ChaCha20-Poly1305` (256-bit) | RFC 8439 |
 | Blind relay layer | I2P Garlic Routing (`SAMv3.3` / `i2pd`) | I2P Spec |
 | Hash / KDF | `BLAKE2s` / `BLAKE2b` + `HKDF` | RFC 7693 / RFC 5869 |
-| Identity signing | `Ed25519` (+ optional `ML-DSA-65`) | RFC 8032 + NIST FIPS 204 |
+| Identity signing | `Ed25519` | RFC 8032 |
 | Local keystore | `Argon2id` + `ChaCha20-Poly1305` | RFC 9106 |
 | Group E2EE | Sender Keys -> `PQ-MLS` | RFC 9420 |
 | Media frame E2EE | `SFrame` | RFC 9605 |

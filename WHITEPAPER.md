@@ -69,8 +69,8 @@ pub trait Extension {
 
 ## 4. Official Extensions
 
-- **`ext-identity` (`bc/identity/1`):** Generates `Ed25519 + X25519 + ML-KEM-768` identity keys and optional `.b32.i2p` relay destination keys, encrypts them with `Argon2id + ChaCha20-Poly1305`, and verifies TOFU fingerprints.
-- **`ext-dm` (`bc/dm/1`):** Direct 1:1 PQ sessions using `NodeId` + optional `.b32.i2p` blind-relay hint.
+- **`ext-identity` (`bc/identity/1`):** Generates `Ed25519 + X25519 + ML-KEM-768` identity keys and I2P destination keys, encrypts them with `Argon2id + ChaCha20-Poly1305`, and verifies TOFU fingerprints.
+- **`ext-dm` (`bc/dm/1`):** Direct 1:1 PQ sessions bind both the node ID and the canonical `.b32.i2p` destination, even when no relay is used.
 - **`ext-rooms` (`bc/rooms/1`):**
   - **Private Rooms (Default):** Created locally and shared via signed invite URIs/QR codes (`bloodchat://join/...`). Invisible to relays and outsiders.
   - **Sharded Merkle DAG:** Per-room append-only DAG of signed, encrypted events; zero netsplit loss.

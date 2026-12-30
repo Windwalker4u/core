@@ -1,7 +1,9 @@
 namespace bloodchat.crypto;
 
 /// Adds ML-KEM to the development service. Entropy is supplied by the host.
-pub layer Crypto.Hybrid: Crypto needs { Crypto, NativeKem } {
+pub layer Crypto.Hybrid = { KemBackend.Live, Crypto.WithKem }
+
+pub layer Crypto.WithKem: Crypto needs { Crypto, KemBackend } {
     fn x_public(key: SecretKey) -> [u8; 32] {
         Crypto.x_public(key)
     }

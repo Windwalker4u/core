@@ -192,7 +192,10 @@ pub fn Responder.respond(hello: [u8], local: PeerIdentity, dh_key: bloodchat.cry
     let remote = point(hello[..32])?
     let pk = [0u8; 1184]
     for i in 0..1184 { pk[i] = hello[32 + i] }
-    let enc = bloodchat.crypto.Crypto.mlkem768_encap(pk) catch { _ => fail .BadKey }
+    let enc = bloodchat.crypto.Crypto.mlkem768_encap(pk) catch {
+        bloodchat.crypto.KemError.Unavailable => fail .CryptoUnavailable
+        _ => fail .BadKey
+    }
     let ciphertext = enc.ciphertext
     let shared = bloodchat.crypto.Encapsulation.take_shared(move enc)
     defer bloodchat.crypto.SecretKey.wipe(move shared)
@@ -220,7 +223,10 @@ pub fn Initiator.complete(move pending: Initiator, reply: [u8], expected: PeerId
     let remote = point(reply[..32])?
     let ct = [0u8; 1088]
     for i in 0..1088 { ct[i] = reply[32 + i] }
-    let shared = bloodchat.crypto.Crypto.mlkem768_decap(kem, ct) catch { _ => fail .Authentication }
+    let shared = bloodchat.crypto.Crypto.mlkem768_decap(kem, ct) catch {
+        bloodchat.crypto.KemError.Unavailable => fail .CryptoUnavailable
+        _ => fail .Authentication
+    }
     defer bloodchat.crypto.SecretKey.wipe(move shared)
     mix_hash(mut state, reply[..1120])
     mix_hybrid(mut state, eph, remote, shared)?

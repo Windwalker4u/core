@@ -86,14 +86,18 @@ test "reject a different destination, node or signing key and corrupted flights"
                 .Ok(result) => { Completion.wipe(move result); assert false }
             }
         }
-        let other = identity(a, 1, "z")?
-        let init = Initiator.start()?
-        let resp = Responder.respond(init.hello, bob, sb, b) catch { _ => { Initiator.cancel(move init); fail HandshakeError.Authentication } }
-        let result = Initiator.complete(move init, resp.reply, bob, alice, sa, a) catch { _ => { Responder.cancel(move resp); fail HandshakeError.Authentication } }
-        defer Completion.wipe(move result)
-        match try Responder.accept(move resp, result.finish, other) {
-            .Err(e) => { assert e == HandshakeError.Authentication }
-            .Ok(keys) => { SessionKeys.wipe(move keys); assert false }
+        for mode in 0..3 {
+            let other = if mode == 0 { identity(a, 1, "z")? }
+                else if mode == 1 { identity(a, 3, "a")? }
+                else { identity(b, 1, "a")? }
+            let init = Initiator.start()?
+            let resp = Responder.respond(init.hello, bob, sb, b) catch { _ => { Initiator.cancel(move init); fail HandshakeError.Authentication } }
+            let result = Initiator.complete(move init, resp.reply, bob, alice, sa, a) catch { _ => { Responder.cancel(move resp); fail HandshakeError.Authentication } }
+            defer Completion.wipe(move result)
+            match try Responder.accept(move resp, result.finish, other) {
+                .Err(e) => { assert e == HandshakeError.Authentication }
+                .Ok(keys) => { SessionKeys.wipe(move keys); assert false }
+            }
         }
     }
 }

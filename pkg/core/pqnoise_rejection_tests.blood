@@ -1,0 +1,121 @@
+namespace bloodchat.core;
+
+priv layer FailedEntropy: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+test "local provider errors are distinct from rejected peer credentials" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let a = sample_key(1)
+        defer bloodchat.crypto.SecretKey.wipe(move a)
+        let b = sample_key(2)
+        defer bloodchat.crypto.SecretKey.wipe(move b)
+        let sa = sample_key(3)
+        defer bloodchat.crypto.SecretKey.wipe(move sa)
+        let sb = sample_key(4)
+        defer bloodchat.crypto.SecretKey.wipe(move sb)
+        let alice = identity(a, 1, "a")?
+        let bob = identity(b, 2, "b")?
+        let init = Initiator.start()?
+        let hello = init.hello.clone()
+        Initiator.cancel(move init)
+        provide { bloodchat.crypto.Crypto.PureBlood } {
+            match try Responder.respond(hello, bob, sb, b) {
+                .Err(e) => { assert e == HandshakeError.CryptoUnavailable }
+                .Ok(p) => { Responder.cancel(move p); assert false }
+            }
+        }
+        provide { FailedEntropy, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+            match try Responder.respond(hello, bob, sb, b) {
+                .Err(e) => { assert e == HandshakeError.CryptoUnavailable }
+                .Ok(p) => { Responder.cancel(move p); assert false }
+            }
+        }
+        let pending = Initiator.start()?
+        provide { bloodchat.crypto.Crypto.PureBlood } {
+            match try Initiator.complete(move pending, [0u8; 1248], bob, alice, sa, a) {
+                .Err(e) => { assert e == HandshakeError.CryptoUnavailable }
+                .Ok(p) => { Completion.wipe(move p); assert false }
+            }
+        }
+
+        // Invalid first ML-KEM public coefficient.
+        hello[32] = 0xffu8
+        hello[33] = 0xffu8
+        match try Responder.respond(hello, bob, sb, b) {
+            .Err(e) => { assert e == HandshakeError.BadKey }
+            .Ok(p) => { Responder.cancel(move p); assert false }
+        }
+    }
+}
+
+test "reject low order points in both flights and an altered hello" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let a = sample_key(1)
+        defer bloodchat.crypto.SecretKey.wipe(move a)
+        let b = sample_key(2)
+        defer bloodchat.crypto.SecretKey.wipe(move b)
+        let sa = sample_key(3)
+        defer bloodchat.crypto.SecretKey.wipe(move sa)
+        let sb = sample_key(4)
+        defer bloodchat.crypto.SecretKey.wipe(move sb)
+        let alice = identity(a, 1, "a")?
+        let bob = identity(b, 2, "b")?
+        let pending = Initiator.start()?
+        let zero = pending.hello.clone()
+        Initiator.cancel(move pending)
+        for i in 0..32 { zero[i] = 0u8 }
+        match try Responder.respond(zero, bob, sb, b) {
+            .Err(e) => { assert e == HandshakeError.BadKey }
+            .Ok(p) => { Responder.cancel(move p); assert false }
+        }
+        let init = Initiator.start()?
+        let hello = init.hello.clone()
+        // Change the public seed without invalidating the public coefficients.
+        hello[1215] = hello[1215] ^ 1u8
+        let resp = Responder.respond(hello, bob, sb, b) catch { _ => { Initiator.cancel(move init); fail HandshakeError.Authentication } }
+        defer Responder.cancel(move resp)
+        match try Initiator.complete(move init, resp.reply, bob, alice, sa, a) {
+            .Err(e) => { assert e == HandshakeError.Authentication }
+            .Ok(p) => { Completion.wipe(move p); assert false }
+        }
+        let next = Initiator.start()?
+        let reply = resp.reply.clone()
+        for i in 0..32 { reply[i] = 0u8 }
+        match try Initiator.complete(move next, reply, bob, alice, sa, a) {
+            .Err(e) => { assert e == HandshakeError.BadKey }
+            .Ok(p) => { Completion.wipe(move p); assert false }
+        }
+    }
+}
+
+test "reject overlong reply and incorrect finish lengths" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let a = sample_key(1)
+        defer bloodchat.crypto.SecretKey.wipe(move a)
+        let b = sample_key(2)
+        defer bloodchat.crypto.SecretKey.wipe(move b)
+        let sa = sample_key(3)
+        defer bloodchat.crypto.SecretKey.wipe(move sa)
+        let sb = sample_key(4)
+        defer bloodchat.crypto.SecretKey.wipe(move sb)
+        let alice = identity(a, 1, "a")?
+        let bob = identity(b, 2, "b")?
+        let init = Initiator.start()?
+        let hello = init.hello.clone()
+        match try Initiator.complete(move init, [0u8; 1249], bob, alice, sa, a) {
+            .Err(e) => { assert e == HandshakeError.BadLength }
+            .Ok(p) => { Completion.wipe(move p); assert false }
+        }
+        let finish = [0u8; 129]
+        for n in [127u64, 129] {
+            let resp = Responder.respond(hello, bob, sb, b)?
+            match try Responder.accept(move resp, finish[..n], alice) {
+                .Err(e) => { assert e == HandshakeError.BadLength }
+                .Ok(keys) => { SessionKeys.wipe(move keys); assert false }
+            }
+        }
+    }
+}

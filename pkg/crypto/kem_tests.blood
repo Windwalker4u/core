@@ -1,7 +1,7 @@
 namespace bloodchat.crypto;
 
 test "ML-KEM-768 provider round trip" {
-    provide { NativeKem } {
+    provide { NativeKem, KemBackend.Live } {
         let KemKeyPair { public_key, secret } = generate_kem([1u8; 64])?
         defer KemSecret.wipe(move secret)
         let Encapsulation { ciphertext, shared } = encapsulate(public_key, [2u8; 32])?
