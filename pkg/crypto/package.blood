@@ -1,0 +1,5 @@
+Package {
+    name: "bloodchat.crypto"
+    caps: []
+    test_caps: [.Random]
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "bloodchat.p2p"
+    caps: []
+}

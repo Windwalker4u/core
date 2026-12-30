@@ -1,0 +1,18 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "pkg/crypto"
+        "pkg/wire"
+        "pkg/core"
+        "pkg/p2p"
+        "pkg/i2p_relay"
+        "pkg/ext_identity"
+        "pkg/ext_dm"
+        "pkg/ext_rooms"
+        "pkg/ext_directory"
+        "pkg/ext_sync"
+        "pkg/ext_files"
+        "pkg/ext_media"
+        "pkg/ffi"
+    ]
+}

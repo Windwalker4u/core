@@ -1,0 +1,130 @@
+namespace bloodchat.crypto;
+
+priv fn key_from_hex(hex: str) -> SecretKey fails { std.Malformed } {
+    let src = [0u8; 32]
+    let _ = std.enc.hex_decode(hex, mut src)?
+    SecretKey.take(mut src)
+}
+
+test "X25519 RFC 7748 and low order rejection" {
+    provide { std.sys.Random.Fixed, Crypto.PureBlood } {
+        let alice = key_from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?
+        defer SecretKey.wipe(move alice)
+        let bob = [0u8; 32]
+        let _ = std.enc.hex_decode("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", mut bob)?
+        let shared = Crypto.x25519(alice, bob)?
+        defer SecretKey.wipe(move shared)
+        assert std.enc.hex_32(shared.slot[0]) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"
+        if (try Crypto.x25519(alice, [0u8; 32])) is .Ok(unexpected) {
+            SecretKey.wipe(move unexpected)
+            assert false
+        }
+    }
+}
+
+test "Ed25519 RFC 8032 empty message" {
+    provide { std.sys.Random.Fixed, Crypto.PureBlood } {
+        let key = key_from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+        defer SecretKey.wipe(move key)
+        let pk = [0u8; 32]
+        let _ = std.enc.hex_decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", mut pk)?
+        let sig = Crypto.sign(key, "")
+        assert std.enc.hex_str(sig) == "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        assert Crypto.verify(pk, "", sig)
+        assert !Crypto.verify(pk, "changed", sig)
+        assert !Crypto.verify(pk, "", sig[..63])
+    }
+}
+
+test "BLAKE2 digests and HKDF-BLAKE2s extraction and expansion" {
+    provide { std.sys.Random.Fixed, Crypto.PureBlood } {
+        assert std.enc.hex_32(Crypto.blake2s("abc")) == "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+        assert std.enc.hex_str(Crypto.blake2b("abc")?) == "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+        let short = Crypto.hkdf("salt", "input", "info")
+        defer SecretKey.wipe(move short)
+        assert std.enc.hex_32(short.slot[0]) == "9c4aa9daae0f39533f3ad12b3d09053fc350155e4a6ae5b691a78eed2cc3abdb"
+        let long = Crypto.hkdf([1u8; 70], "input", "info")
+        defer SecretKey.wipe(move long)
+        assert std.enc.hex_32(long.slot[0]) == "c64d9b12cdf5265e3e4fa6ed4ea16b1214db09f33ea834577107e3b17fafa7e4"
+    }
+}
+
+test "Argon2id derives 32 bytes" {
+    provide { std.sys.Random.Fixed, Crypto.PureBlood } {
+        let key = Crypto.argon2id("password", "somesalt", 32, 2, 1)?
+        defer SecretKey.wipe(move key)
+        assert std.enc.hex_32(key.slot[0]) == "31111cc053ba0a799c0884148fd7ec9dc3631f3e8cf476cca9521d4ccc5136e8"
+    }
+}
+
+test "ChaCha20-Poly1305 authenticates associated data and rejects truncation" {
+    provide { std.sys.Random.Fixed, Crypto.PureBlood } {
+        let src = [1u8; 32]
+        let key = SecretKey.take(mut src)
+        defer SecretKey.wipe(move key)
+        assert std.bytes.eq(src, [0u8; 32])
+        let nonce = [0u8; 12]
+        let sealed = Crypto.aead_seal(key, nonce, "aad", "hello")?
+        assert std.enc.hex_str(sealed) == "694221bd818fd1ad6941967ca967794487d603f595"
+        assert (try Crypto.aead_open(key, nonce, "other", sealed)) is .Err(_)
+        assert (try Crypto.aead_open(key, nonce, "aad", sealed[..15])) is .Err(_)
+        assert Crypto.random_bytes(17)?.len() == 17
+    }
+}
+
+test "authenticated round trips and bit flips" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Random.Fixed, Crypto.PureBlood } {
+        let src = [7u8; 32]
+        let key = SecretKey.take(mut src)
+        defer SecretKey.wipe(move key)
+        let data = t.bytes(256)
+        let aad = t.bytes(32)
+        let nonce = [0u8; 12]
+        nonce[0] = seed.to_u8()
+        let sealed = Crypto.aead_seal(key, nonce, aad, data)?
+        assert sealed.len() == data.len() + 16
+        assert std.bytes.eq(Crypto.aead_open(key, nonce, aad, sealed)?, data)
+        let index = t.pick(sealed.len())
+        sealed[index] = sealed[index] ^ 1u8
+        assert (try Crypto.aead_open(key, nonce, aad, sealed)) is .Err(_)
+    }
+}
+test "key transfer and cleanup overwrite the source and owned memory" {
+    let src = [42u8; 32]
+    let key = SecretKey.take(mut src)
+    assert std.bytes.eq(src, [0u8; 32])
+    assert std.bytes.eq(key.slot[0], [42u8; 32])
+    zero_key(mut key)
+    assert std.bytes.eq(key.slot[0], [0u8; 32])
+    SecretKey.wipe(move key)
+}
+
+test "development layer refuses ML-KEM without producing keys" {
+    provide { std.sys.Random.Fixed, Crypto.PureBlood } {
+        match try Crypto.mlkem768_keygen() {
+            .Err(e) => { assert e is .Unavailable }
+            .Ok(pair) => {
+                let KemKeyPair { public_key: _, secret } = pair
+                KemSecret.wipe(move secret)
+                assert false
+            }
+        }
+        match try Crypto.mlkem768_encap([0u8; 1184]) {
+            .Err(e) => { assert e is .Unavailable }
+            .Ok(enc) => {
+                let Encapsulation { ciphertext: _, shared } = enc
+                SecretKey.wipe(move shared)
+                assert false
+            }
+        }
+        let sk = KemSecret { bytes: Vec.new<u8>() }
+        defer KemSecret.wipe(move sk)
+        match try Crypto.mlkem768_decap(sk, [0u8; 1088]) {
+            .Err(e) => { assert e is .Unavailable }
+            .Ok(shared) => {
+                SecretKey.wipe(move shared)
+                assert false
+            }
+        }
+    }
+}

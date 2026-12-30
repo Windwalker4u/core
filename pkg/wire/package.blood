@@ -1,0 +1,4 @@
+Package {
+    name: "bloodchat.wire"
+    caps: []
+}

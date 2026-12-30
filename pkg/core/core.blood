@@ -1,0 +1,67 @@
+namespace bloodchat.core;
+
+pub struct PeerAddr { priv destination: str }
+@derive(Copy)
+pub struct InvalidPeer {}
+
+/// Standard 256-bit I2P addresses have 52 lowercase base32 digits.
+/// Only the high bit of the last digit carries data.
+pub fn PeerAddr.parse(destination: str) -> PeerAddr fails { InvalidPeer } {
+    if destination.len() != 60 || !std.text.ends_with(destination, ".b32.i2p") {
+        fail InvalidPeer {}
+    }
+    for i in 0..51 {
+        let c = destination.byte(i)
+        if !(c >= 'a' && c <= 'z') && !(c >= '2' && c <= '7') {
+            fail InvalidPeer {}
+        }
+    }
+    if destination.byte(51) != 'a' && destination.byte(51) != 'q' { fail InvalidPeer {} }
+    PeerAddr { destination: destination.clone() }
+}
+
+pub fn PeerAddr.as_str(addr: PeerAddr) -> str { addr.destination.clone() }
+
+@derive(Copy)
+pub struct NodeId { bytes: [u8; 32] }
+@derive(Copy)
+pub struct StreamId { value: u64 }
+@derive(Copy)
+pub enum TransportError { Unreachable, Closed, Backpressure, TooLarge }
+
+pub service Transport {
+    fn open_stream(peer: PeerAddr) -> StreamId fails { TransportError };
+    fn send_stream(peer: PeerAddr, stream: StreamId, data: [u8]) fails { TransportError };
+    fn close_stream(peer: PeerAddr, stream: StreamId) fails { TransportError };
+    fn send_datagram(peer: PeerAddr, data: [u8]) fails { TransportError };
+}
+
+pub trait Extension {
+    fn protocol_id(ext: Self) -> str;
+    fn on_peer_connected(mut ext: Self, peer: NodeId);
+    fn on_stream_open(mut ext: Self, peer: NodeId, stream_id: StreamId);
+    fn on_stream_data(mut ext: Self, peer: NodeId, stream_id: StreamId, data: [u8]);
+    fn on_datagram(mut ext: Self, peer: NodeId, data: [u8]);
+    fn on_tick(mut ext: Self, now_ns: u64);
+}
+
+pub service Store {
+    fn put(key: str, value: Vec<u8>);
+    fn get(key: str) -> Vec<u8> fails { std.NotFound };
+    fn delete(key: str) -> bool;
+}
+
+/// Each provide scope starts with an empty store and owns all values.
+pub layer MemStore(): Store {
+    let entries: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>> =
+        std.sync.Shared.new_mutex(Map.new<str, Vec<u8>>());
+    fn put(key: str, value: Vec<u8>) {
+        entries.with_mutex(|mut m: Map<str, Vec<u8>>| { m.insert(key.clone(), value.clone()) })
+    }
+    fn get(key: str) -> Vec<u8> fails { std.NotFound } {
+        entries.with_mutex(|mut m: Map<str, Vec<u8>>| { try m.get(key) })?
+    }
+    fn delete(key: str) -> bool {
+        entries.with_mutex(|mut m: Map<str, Vec<u8>>| { m.remove(key) is .Some(_) })
+    }
+}

@@ -1,0 +1,141 @@
+namespace bloodchat.crypto;
+
+/// Consume with defer SecretKey.wipe(move key) immediately after acquisition.
+pub linear struct SecretKey { priv slot: buf<[u8; 32]> }
+
+pub fn SecretKey.take(mut src: [u8; 32]) -> SecretKey {
+    let slot = std.buf.one([0u8; 32])
+    std.crypto.Wipe.wipe_transfer(mut src, mut slot[0])
+    SecretKey { slot }
+}
+
+priv fn zero_key(mut key: SecretKey) {
+    std.crypto.Wipe.wipe_in_place(mut key.slot[0])
+}
+
+pub fn SecretKey.wipe(move key: SecretKey) {
+    zero_key(mut key)
+    let SecretKey { slot: _ } = key
+}
+
+@derive(Copy)
+pub enum KemError { Unavailable, InvalidKey, InvalidCiphertext }
+pub linear struct KemSecret { priv bytes: Vec<u8> }
+pub linear struct KemKeyPair { public_key: [u8; 1184], secret: KemSecret }
+pub linear struct Encapsulation { ciphertext: [u8; 1088], shared: SecretKey }
+
+pub fn KemSecret.wipe(move key: KemSecret) {
+    let KemSecret { bytes } = key
+    bytes.zeroize()
+}
+
+pub service Crypto {
+    fn random_bytes(n: u64) -> Vec<u8> fails { std.os.Errno };
+    fn x25519(key: SecretKey, peer: [u8; 32]) -> SecretKey fails { std.crypto.X25519Error };
+    fn mlkem768_keygen() -> KemKeyPair fails { KemError };
+    fn mlkem768_encap(public_key: [u8; 1184]) -> Encapsulation fails { KemError };
+    fn mlkem768_decap(secret: KemSecret, ciphertext: [u8; 1088]) -> SecretKey fails { KemError };
+    fn sign(key: SecretKey, message: [u8]) -> [u8; 64];
+    fn verify(public_key: [u8; 32], message: [u8], signature: [u8]) -> bool;
+    fn aead_seal(key: SecretKey, nonce: [u8; 12], aad: [u8], data: [u8]) -> Vec<u8> fails { std.crypto.AeadSealError };
+    fn aead_open(key: SecretKey, nonce: [u8; 12], aad: [u8], data: [u8]) -> Vec<u8> fails { std.crypto.AeadOpenError };
+    fn blake2s(data: [u8]) -> [u8; 32];
+    fn blake2b(data: [u8]) -> Vec<u8> fails { std.crypto.Blake2bError };
+    fn hkdf(salt: [u8], ikm: [u8], info: [u8]) -> SecretKey;
+    fn argon2id(password: [u8], salt: [u8], mem_kib: u32, iterations: u32, lanes: u32) -> SecretKey fails { std.crypto.Argon2Error };
+}
+
+/// Development only. No fallback to a classical exchange when ML-KEM is unavailable.
+pub layer Crypto.PureBlood: Crypto needs { std.sys.Random } {
+    fn random_bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.sys.Random.bytes(n)?
+    }
+
+    fn x25519(key: SecretKey, peer: [u8; 32]) -> SecretKey fails { std.crypto.X25519Error } {
+        let out = [0u8; 32]
+        std.crypto.x25519_shared_into(key.slot[0], peer, mut out)?
+        SecretKey.take(mut out)
+    }
+
+    fn mlkem768_keygen() -> KemKeyPair fails { KemError } {
+        fail .Unavailable
+    }
+
+    fn mlkem768_encap(_public_key: [u8; 1184]) -> Encapsulation fails { KemError } {
+        fail .Unavailable
+    }
+
+    fn mlkem768_decap(_secret: KemSecret, _ciphertext: [u8; 1088]) -> SecretKey fails { KemError } {
+        fail .Unavailable
+    }
+
+    fn sign(key: SecretKey, message: [u8]) -> [u8; 64] {
+        std.crypto.ed25519_sign_bytes(key.slot[0], message)
+    }
+
+    fn verify(public_key: [u8; 32], message: [u8], signature: [u8]) -> bool {
+        std.crypto.ed25519_verify_bytes(public_key, message, signature) == .Valid
+    }
+
+    fn aead_seal(key: SecretKey, nonce: [u8; 12], aad: [u8], data: [u8]) -> Vec<u8> fails { std.crypto.AeadSealError } {
+        let out = std.bytes.Bytes.new()
+        std.crypto.chacha20_poly1305_seal(key.slot[0], nonce, aad, data, mut out)?
+        out.into_vec()
+    }
+
+    fn aead_open(key: SecretKey, nonce: [u8; 12], aad: [u8], data: [u8]) -> Vec<u8> fails { std.crypto.AeadOpenError } {
+        let out = std.bytes.Bytes.new()
+        std.crypto.chacha20_poly1305_open(key.slot[0], nonce, aad, data, mut out)?
+        out.into_vec()
+    }
+
+    fn blake2s(data: [u8]) -> [u8; 32] {
+        std.crypto.blake2s_256(data)
+    }
+
+    fn blake2b(data: [u8]) -> Vec<u8> fails { std.crypto.Blake2bError } {
+        std.crypto.blake2b(data, 32)?
+    }
+
+    fn hkdf(salt: [u8], ikm: [u8], info: [u8]) -> SecretKey {
+        let prk = [0u8; 32]
+        hmac_blake2s(salt, ikm, false, mut prk)
+        let out = [0u8; 32]
+        hmac_blake2s(prk, info, true, mut out)
+        std.crypto.Wipe.wipe_in_place(mut prk)
+        SecretKey.take(mut out)
+    }
+
+    fn argon2id(password: [u8], salt: [u8], mem_kib: u32, iterations: u32, lanes: u32) -> SecretKey fails { std.crypto.Argon2Error } {
+        let out = [0u8; 32]
+        std.crypto.argon2id_into(password, salt, mem_kib, iterations, lanes, mut out)?
+        SecretKey.take(mut out)
+    }
+}
+
+/// HKDF-BLAKE2s uses HMAC (64-byte block), not BLAKE2's native keyed mode.
+/// A single 32-byte output block needs only the first expand counter.
+priv fn hmac_blake2s(key: [u8], data: [u8], expand: bool, mut out: [u8; 32]) {
+    let pad = [0u8; 64]
+    if key.len > 64 {
+        let hash = std.crypto.Blake2s.new()
+        hash.update(key)
+        hash.finish_into_wipe(mut pad)
+    } else {
+        for i in 0..key.len { pad[i] = key[i] }
+    }
+    for i in 0..64 { pad[i] = pad[i] ^ 0x36u8 }
+    let inner = std.crypto.Blake2s.new()
+    inner.update(pad)
+    inner.update(data)
+    if expand { inner.update([1u8]) }
+    let digest = [0u8; 32]
+    inner.finish_into_wipe(mut digest)
+    for i in 0..64 { pad[i] = pad[i] ^ 0x36u8 ^ 0x5cu8 }
+    let outer = std.crypto.Blake2s.new()
+    outer.update(pad)
+    outer.update(digest)
+    outer.finish_into_wipe(mut out)
+    std.crypto.Wipe.wipe_in_place(mut digest)
+    std.crypto.Wipe.wipe_in_place(mut pad)
+}
