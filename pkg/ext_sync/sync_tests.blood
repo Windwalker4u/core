@@ -13,6 +13,21 @@ priv layer CaptureTransport(delivered: std.sync.Shared<std.sync.Mutex<Vec<Vec<u8
     fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {}
 }
 
+priv fn contains_ascii(haystack: [u8], needle: str) -> bool {
+    if needle.len() == 0 || haystack.len < needle.len() { return false }
+    for i in 0..=(haystack.len - needle.len()) {
+        let matched = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
 test "EncryptedStore encrypts values at rest and rejects tampering or wrong key" {
     let key_a = [0x11u8; 32]
     let key_b = [0x22u8; 32]
@@ -23,13 +38,11 @@ test "EncryptedStore encrypts values at rest and rejects tampering or wrong key"
             assert std.bytes.eq(plain, "top-secret-payload")
         }
 
-        // Underlying store must hold ciphertext, not plaintext.
         let raw = bloodchat.core.Store.get("secret/doc")?
         assert raw.len() >= 33
         assert raw[0] == 'B' && raw[1] == 'C' && raw[2] == 'E' && raw[3] == 'S'
         assert !std.bytes.eq(raw, "top-secret-payload")
 
-        // Wrong key must fail closed.
         provide { EncryptedStore(key_b) } {
             assert (try bloodchat.core.Store.get("secret/doc")) is .Err(_)
         }
@@ -62,47 +75,54 @@ test "ingest_event persists encrypted events and rejects replayed (author, seq)"
     }
 }
 
-test "queued outbound messages survive SyncExtension restart and encrypted DB reopen, delivered once in order" {
+test "queued outbound messages survive SyncExtension restart and encrypted bsqlite reopen, delivered once in order" {
     let storage_key = [0x55u8; 32]
     let wrong_key = [0x99u8; 32]
     let peer = bloodchat.core.PeerAddr.parse("${std.text.repeat("c", 51)}q.b32.i2p")?
     let local_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("d", 51)}q.b32.i2p")?
-    let db_path = "/tmp/bloodchat-ext-sync-recovery-test.bcdb"
+    let db_path = "/tmp/bloodchat-ext-sync-bsqlite-recovery.sqlite"
 
     let delivered = std.sync.Shared.new_mutex(Vec.new<Vec<u8>>())
     defer std.sync.Shared.release_mutex(move delivered)
+    let err_log = std.sync.Shared.new_mutex(WriteErrorLog.new())
+    defer std.sync.Shared.release_mutex(move err_log)
 
     provide { std.sys.SystemFs, std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
         let _ = try std.sys.Fs.remove(db_path)
 
-        // Session 1: queue two messages while warming up, then shut down.
+        // Session 1: queue two messages into encrypted bsqlite while warming up, then close.
         provide {
-            FileEncryptedStore(db_path, storage_key),
+            BsqliteEncryptedStore(db_path, storage_key, err_log),
             CaptureTransport(delivered),
         } {
             let sync1 = SyncExtension.open()?
             assert sync1.protocol_id() == "bc/sync/1"
             sync1.update_warmup(.BuildingTunnels { progress_pct: 40 })
 
-            assert !sync1.enqueue_or_send(peer, "queued-first")?
-            assert !sync1.enqueue_or_send(peer, "queued-second")?
+            assert !sync1.enqueue_or_send(peer, "queued-first-secret")?
+            assert !sync1.enqueue_or_send(peer, "queued-second-secret")?
             assert sync1.pending_ids.len() == 2
             assert sync1.flush_outbox()? == 0
         }
+        assert err_log.with_mutex(|mut l: WriteErrorLog| { l.failure_count }) == 0
 
-        // Verify the persisted database on disk is encrypted (BCDB header, no plaintext leak).
-        let disk_bytes = std.sys.Fs.read_regular_bounded(db_path, MAX_DB_FILE_BYTES)?
+        // Verify the file on disk is a real SQLite 3 database and contains zero plaintext secrets.
+        let disk_bytes = std.sys.Fs.read_regular_bounded(db_path, 4194304)?
         let disk = disk_bytes.view_of()
-        assert disk.len >= 33
-        assert disk[0] == 'B' && disk[1] == 'C' && disk[2] == 'D' && disk[3] == 'B'
+        assert disk.len >= 16
+        assert std.bytes.eq(disk[0..15], "SQLite format 3")
+        assert !contains_ascii(disk, "queued-first-secret")
+        assert !contains_ascii(disk, "queued-second-secret")
 
-        // Reopening with the wrong key must fail closed.
-        let wrong_open = try load_file_db(db_path, wrong_key)
-        assert wrong_open is .Err(.CryptoFailed)
+        // Reopening with the wrong key must fail closed when reading stored keys.
+        let wrong_db = EncryptedSqliteDb.open(db_path, wrong_key)?
+        defer EncryptedSqliteDb.close(move wrong_db)
+        let wrong_read: Option<Vec<u8>> = try wrong_db.get(OUTBOX_INDEX_KEY)
+        assert wrong_read is .None
 
-        // Session 2 (restart): fresh SyncExtension on the reopened encrypted DB recovers and delivers once in order.
+        // Session 2 (restart): fresh SyncExtension on the reopened encrypted bsqlite DB delivers once in order.
         provide {
-            FileEncryptedStore(db_path, storage_key),
+            BsqliteEncryptedStore(db_path, storage_key, err_log),
             CaptureTransport(delivered),
         } {
             let sync2 = SyncExtension.new()
@@ -127,9 +147,33 @@ test "queued outbound messages survive SyncExtension restart and encrypted DB re
         out
     })
     assert msgs.len() == 3
-    assert std.bytes.eq(msgs[0], "queued-first")
-    assert std.bytes.eq(msgs[1], "queued-second")
+    assert std.bytes.eq(msgs[0], "queued-first-secret")
+    assert std.bytes.eq(msgs[1], "queued-second-secret")
     assert std.bytes.eq(msgs[2], "live-third")
+}
+
+test "encrypted bsqlite reports failed writes explicitly instead of silently dropping them" {
+    let storage_key = [0x77u8; 32]
+    let bad_path = "/nonexistent-bloodchat-dir/cannot-open.sqlite"
+    let err_log = std.sync.Shared.new_mutex(WriteErrorLog.new())
+    defer std.sync.Shared.release_mutex(move err_log)
+
+    provide { std.sys.SystemFs, std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        // Opening a non-writable path fails explicitly with StoreWriteFailed.
+        match try EncryptedSqliteDb.open(bad_path, storage_key) {
+            .Err(e) => { assert e == .StoreWriteFailed }
+            .Ok(db) => { EncryptedSqliteDb.close(move db); assert false }
+        }
+
+        // BsqliteEncryptedStore layer also fails explicitly on open when path is invalid.
+        let opened = try {
+            provide { BsqliteEncryptedStore(bad_path, storage_key, err_log) } {
+                bloodchat.core.Store.put("k", std.bytes.of_str("v"))
+            }
+            true
+        }
+        assert opened is .Err(.StoreWriteFailed)
+    }
 }
 
 test "sync event decoder fuzzing with std.Tape never panics" (_seed: u64, mut t: std.Tape) {

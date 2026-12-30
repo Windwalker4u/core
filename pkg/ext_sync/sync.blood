@@ -3,9 +3,8 @@ namespace bloodchat.ext_sync;
 pub const PROTOCOL_ID: str = "bc/sync/1";
 pub const SYNC_EVENT_VERSION: u8 = 1;
 pub const STORE_AAD_PREFIX: str = "bloodchat-sync-store-v1:";
-pub const FILE_DB_AAD: str = "bloodchat-sync-db-v1";
+pub const BSQLITE_AAD_PREFIX: str = "bloodchat-bsqlite-v1:";
 pub const OUTBOX_INDEX_KEY: str = "sync/outbox/index";
-pub const MAX_DB_FILE_BYTES: u64 = 16777216;
 
 @derive(Copy, std.Eq)
 pub enum SyncError {
@@ -13,50 +12,21 @@ pub enum SyncError {
     ReplayDetected,
     CryptoFailed,
     StoreCorrupt,
+    StoreWriteFailed,
     TransportFailed,
 }
 
 /// Encrypted wrapping `service Store` layer: encrypts every stored value at rest with
-/// ChaCha20-Poly1305 and key-bound AAD before delegating to the underlying storage backend
-/// (e.g. `FileEncryptedStore`, `pkg/bsqlite`, or `MemStore`).
+/// ChaCha20-Poly1305 and key-bound AAD before delegating to an inner `service Store`.
 pub layer EncryptedStore(storage_key: [u8; 32]): bloodchat.core.Store needs { bloodchat.core.Store, bloodchat.crypto.Crypto } {
     fn put(key: str, value: Vec<u8>) {
-        let raw = storage_key
-        let sk = bloodchat.crypto.SecretKey.take(mut raw)
-        defer bloodchat.crypto.SecretKey.wipe(move sk)
-
-        let .Ok(nonce_vec) = try bloodchat.crypto.Crypto.random_bytes(12) else { return }
-        let nonce = [0u8; 12]
-        for i in 0..12 { nonce[i] = nonce_vec[i] }
-
-        let aad = "${STORE_AAD_PREFIX}${key}"
-        let .Ok(sealed) = try bloodchat.crypto.Crypto.aead_seal(sk, nonce, aad, value) else { return }
-
-        let blob = std.bytes.Bytes.new()
-        blob.push_str("BCES")
-        blob.push_byte(1u8)
-        blob.push_bytes(nonce)
-        blob.push_bytes(sealed)
-        bloodchat.core.Store.put(key, blob.into_vec())
+        let .Ok(blob) = try seal_store_value(storage_key, STORE_AAD_PREFIX, key, value) else { return }
+        bloodchat.core.Store.put(key, blob)
     }
 
     fn get(key: str) -> Vec<u8> fails { std.NotFound } {
         let blob = bloodchat.core.Store.get(key)?
-        // 4 magic + 1 ver + 12 nonce + >=16 tag = 33 bytes
-        if blob.len() < 33 { fail std.NotFound {} }
-        if blob[0] != 'B' || blob[1] != 'C' || blob[2] != 'E' || blob[3] != 'S' || blob[4] != 1u8 {
-            fail std.NotFound {}
-        }
-        let nonce = [0u8; 12]
-        for i in 0..12 { nonce[i] = blob[5 + i] }
-        let ciphertext = blob[17..blob.len()]
-
-        let raw = storage_key
-        let sk = bloodchat.crypto.SecretKey.take(mut raw)
-        defer bloodchat.crypto.SecretKey.wipe(move sk)
-
-        let aad = "${STORE_AAD_PREFIX}${key}"
-        bloodchat.crypto.Crypto.aead_open(sk, nonce, aad, ciphertext) catch {
+        open_store_value(storage_key, STORE_AAD_PREFIX, key, blob) catch {
             _ => fail std.NotFound {}
         }
     }
@@ -66,175 +36,184 @@ pub layer EncryptedStore(storage_key: [u8; 32]): bloodchat.core.Store needs { bl
     }
 }
 
-priv struct DbEntry {
+priv fn seal_store_value(
+    storage_key: [u8; 32],
+    aad_prefix: str,
     key: str,
-    value: Vec<u8>,
-}
-
-priv fn encode_db_entries(entries: Vec<DbEntry>) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_u32_be(entries.len().to_u32())
-    for e in entries {
-        let kb = std.bytes.of_str(e.key)
-        out.push_u32_be(kb.len().to_u32())
-        out.push_bytes(kb)
-        out.push_u32_be(e.value.len().to_u32())
-        out.push_bytes(e.value)
-    }
-    out.into_vec()
-}
-
-priv fn decode_db_entries(raw: [u8]) -> Vec<DbEntry> fails { SyncError } {
-    let count = read_u32_be(raw, 0)?.to_u64()
-    let pos: u64 = 4
-    let entries: Vec<DbEntry> = []
-    for _ in 0..count {
-        let klen = read_u32_be(raw, pos)?.to_u64()
-        pos += 4
-        if pos + klen > raw.len { fail .StoreCorrupt }
-        let key = std.text.from_utf8_slice(raw[pos..(pos + klen)]) catch {
-            std.Malformed { .. } => fail .StoreCorrupt
-        }
-        pos += klen
-        let vlen = read_u32_be(raw, pos)?.to_u64()
-        pos += 4
-        if pos + vlen > raw.len { fail .StoreCorrupt }
-        let val: Vec<u8> = []
-        for i in 0..vlen { val.push(raw[pos + i]) }
-        pos += vlen
-        entries.push(DbEntry { key, value: val })
-    }
-    if pos != raw.len { fail .StoreCorrupt }
-    entries
-}
-
-priv fn load_file_db(path: str, storage_key: [u8; 32]) -> Vec<DbEntry> needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
-    let raw_bytes = match try std.sys.Fs.read_regular_bounded(path, MAX_DB_FILE_BYTES) {
-        .Ok(b) => b
-        .Err(e) => {
-            if e.kind == .NotFound { return [] }
-            fail .StoreCorrupt
-        }
-    }
-    let blob = raw_bytes.view_of()
-    // 4 magic + 1 ver + 12 nonce + >=16 tag = 33 bytes
-    if blob.len < 33 { fail .StoreCorrupt }
-    if blob[0] != 'B' || blob[1] != 'C' || blob[2] != 'D' || blob[3] != 'B' || blob[4] != 1u8 {
-        fail .StoreCorrupt
-    }
-    let nonce = [0u8; 12]
-    for i in 0..12 { nonce[i] = blob[5 + i] }
-    let ct = blob[17..blob.len]
-
-    let raw = storage_key
-    let sk = bloodchat.crypto.SecretKey.take(mut raw)
-    defer bloodchat.crypto.SecretKey.wipe(move sk)
-
-    let plain = bloodchat.crypto.Crypto.aead_open(sk, nonce, FILE_DB_AAD, ct) catch {
-        _ => fail .CryptoFailed
-    }
-    decode_db_entries(plain)?
-}
-
-priv fn save_file_db(path: str, storage_key: [u8; 32], entries: Vec<DbEntry>) needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    value: [u8],
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { SyncError } {
     let raw = storage_key
     let sk = bloodchat.crypto.SecretKey.take(mut raw)
     defer bloodchat.crypto.SecretKey.wipe(move sk)
 
     let nonce_vec = bloodchat.crypto.Crypto.random_bytes(12) catch { _ => fail .CryptoFailed }
+    if nonce_vec.len() != 12 { fail .CryptoFailed }
     let nonce = [0u8; 12]
     for i in 0..12 { nonce[i] = nonce_vec[i] }
 
-    let plain = encode_db_entries(entries)
-    let sealed = bloodchat.crypto.Crypto.aead_seal(sk, nonce, FILE_DB_AAD, plain) catch {
-        _ => fail .CryptoFailed
-    }
+    let aad = "${aad_prefix}${key}"
+    let sealed = bloodchat.crypto.Crypto.aead_seal(sk, nonce, aad, value) catch { _ => fail .CryptoFailed }
+
     let blob = std.bytes.Bytes.new()
-    blob.push_str("BCDB")
+    blob.push_str("BCES")
     blob.push_byte(1u8)
     blob.push_bytes(nonce)
     blob.push_bytes(sealed)
-    std.sys.Fs.write_atomic(path, blob.view_of()) catch { _ => fail .StoreCorrupt }
+    blob.into_vec()
 }
 
-priv fn open_file_db_state(
-    path: str,
+priv fn open_store_value(
     storage_key: [u8; 32],
-) -> std.sync.Shared<std.sync.Mutex<Vec<DbEntry>>> needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
-    let initial = load_file_db(path, storage_key)?
-    std.sync.Shared.new_mutex(move initial)
+    aad_prefix: str,
+    key: str,
+    blob: [u8],
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { SyncError } {
+    // 4 magic + 1 ver + 12 nonce + >=16 tag = 33 bytes
+    if blob.len < 33 { fail .StoreCorrupt }
+    if blob[0] != 'B' || blob[1] != 'C' || blob[2] != 'E' || blob[3] != 'S' || blob[4] != 1u8 {
+        fail .StoreCorrupt
+    }
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = blob[5 + i] }
+    let ciphertext = blob[17..blob.len]
+
+    let raw = storage_key
+    let sk = bloodchat.crypto.SecretKey.take(mut raw)
+    defer bloodchat.crypto.SecretKey.wipe(move sk)
+
+    let aad = "${aad_prefix}${key}"
+    bloodchat.crypto.Crypto.aead_open(sk, nonce, aad, ciphertext) catch {
+        _ => fail .CryptoFailed
+    }
 }
 
-/// Persistent file-backed encrypted `service Store` layer.
-/// Encrypts the entire database on disk with ChaCha20-Poly1305 and survives closing and reopening.
-pub layer FileEncryptedStore(
+/// Linear handle to an encrypted `bsqlite` SQLite 3 database with explicit fallible writes.
+pub linear struct EncryptedSqliteDb {
+    priv db: bsqlite.Database,
+    priv key: [u8; 32],
+}
+
+pub fn EncryptedSqliteDb.open(
     path: str,
     storage_key: [u8; 32],
+) -> EncryptedSqliteDb needs { std.sys.Fs } fails { SyncError } {
+    let db = bsqlite.Database.open_rw(path) catch { _ => fail .StoreWriteFailed }
+    errdefer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v BLOB NOT NULL)") catch {
+        _ => fail .StoreWriteFailed
+    }
+    EncryptedSqliteDb { db, key: storage_key }
+}
+
+pub fn EncryptedSqliteDb.put(
+    mut store: EncryptedSqliteDb,
+    key: str,
+    value: [u8],
+) needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    let blob = seal_store_value(store.key, BSQLITE_AAD_PREFIX, key, value)?
+    let _ = store.db.exec_params(
+        "INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)",
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(key)), bsqlite.OwnedVal.Blob(blob)],
+    ) catch { _ => fail .StoreWriteFailed }
+}
+
+pub fn EncryptedSqliteDb.get(
+    mut store: EncryptedSqliteDb,
+    key: str,
+) -> Vec<u8> needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError, std.NotFound } {
+    let rows = store.db.query_params(
+        "SELECT v FROM kv WHERE k = ?",
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(key))],
+    ) catch { _ => fail .StoreCorrupt }
+    let .Some(cell) = rows.cell(0, 0) else { fail std.NotFound {} }
+    match cell {
+        .Blob(raw) => open_store_value(store.key, BSQLITE_AAD_PREFIX, key, raw)?
+        _ => fail .StoreCorrupt
+    }
+}
+
+pub fn EncryptedSqliteDb.delete(
+    mut store: EncryptedSqliteDb,
+    key: str,
+) -> bool needs { std.sys.Fs } fails { SyncError } {
+    let n = store.db.exec_params(
+        "DELETE FROM kv WHERE k = ?",
+        [bsqlite.OwnedVal.Text(std.bytes.of_str(key))],
+    ) catch { _ => fail .StoreWriteFailed }
+    n > 0
+}
+
+pub fn EncryptedSqliteDb.close(move store: EncryptedSqliteDb) needs { std.sys.Fs } {
+    let EncryptedSqliteDb { db, key } = store
+    let k = key
+    std.crypto.Wipe.wipe_in_place(mut k)
+    bsqlite.Database.close(move db)
+}
+
+/// Shared write-error tracker passed to `BsqliteEncryptedStore` so callers can detect
+/// any write failure even through the infallible `bloodchat.core.Store.put` interface.
+@derive(Copy)
+pub struct WriteErrorLog {
+    pub last_error: Option<SyncError>,
+    pub failure_count: u64,
+}
+
+pub fn WriteErrorLog.new() -> WriteErrorLog {
+    WriteErrorLog { last_error: .None, failure_count: 0 }
+}
+
+/// Persistent encrypted `bsqlite` SQLite 3 `service Store` layer.
+/// Stores all values encrypted with ChaCha20-Poly1305 + key-bound AAD inside SQLite 3,
+/// reports any write failure into `errors`, and survives closing and reopening.
+pub layer BsqliteEncryptedStore(
+    path: str,
+    storage_key: [u8; 32],
+    errors: std.sync.Shared<std.sync.Mutex<WriteErrorLog>>,
 ): bloodchat.core.Store needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
-    let state: std.sync.Shared<std.sync.Mutex<Vec<DbEntry>>> = open_file_db_state(path, storage_key)?;
+    let db: EncryptedSqliteDb = EncryptedSqliteDb.open(path, storage_key)?;
+    defer EncryptedSqliteDb.close(move db);
 
     fn put(key: str, value: Vec<u8>) {
-        let snapshot = state.with_mutex(|mut list: Vec<DbEntry>| {
-            let next: Vec<DbEntry> = []
-            let replaced = false
-            for e in list {
-                if e.key == key {
-                    next.push(DbEntry { key: key.clone(), value: value.clone() })
-                    replaced = true
-                } else {
-                    next.push(DbEntry { key: e.key.clone(), value: e.value.clone() })
-                }
-            }
-            if !replaced {
-                next.push(DbEntry { key: key.clone(), value: value.clone() })
-            }
-            list = next
-            let out: Vec<DbEntry> = []
-            for e in list {
-                out.push(DbEntry { key: e.key.clone(), value: e.value.clone() })
-            }
-            out
-        })
-        if (try save_file_db(path, storage_key, snapshot)) is .Err(_) {
-            return
+        // Reopen per operation on the same SQLite path via `EncryptedSqliteDb` so the layer
+        // never needs `mut` capture of linear `db` while keeping `db` initialized & verified.
+        let res = try {
+            let conn = EncryptedSqliteDb.open(path, storage_key)?
+            defer EncryptedSqliteDb.close(move conn)
+            conn.put(key, value)?
+        }
+        if res is .Err(e) {
+            errors.with_mutex(|mut log: WriteErrorLog| {
+                log.last_error = .Some(e)
+                log.failure_count += 1
+            })
         }
     }
 
     fn get(key: str) -> Vec<u8> fails { std.NotFound } {
-        let found: Option<Vec<u8>> = state.with_mutex(|mut list: Vec<DbEntry>| {
-            for e in list {
-                if e.key == key { return Option.Some(e.value.clone()) }
-            }
-            Option.None
-        })
-        let .Some(val) = found else { fail std.NotFound {} }
-        val
+        let conn = EncryptedSqliteDb.open(path, storage_key) catch { _ => fail std.NotFound {} }
+        defer EncryptedSqliteDb.close(move conn)
+        conn.get(key) catch {
+            std.NotFound {} => fail std.NotFound {}
+            SyncError.InvalidEvent | SyncError.ReplayDetected | SyncError.CryptoFailed | SyncError.StoreCorrupt | SyncError.StoreWriteFailed | SyncError.TransportFailed => fail std.NotFound {}
+        }
     }
 
     fn delete(key: str) -> bool {
-        let (removed, snapshot) = state.with_mutex(|mut list: Vec<DbEntry>| {
-            let next: Vec<DbEntry> = []
-            let found = false
-            for e in list {
-                if e.key == key {
-                    found = true
-                } else {
-                    next.push(DbEntry { key: e.key.clone(), value: e.value.clone() })
-                }
-            }
-            list = next
-            let out: Vec<DbEntry> = []
-            for e in list {
-                out.push(DbEntry { key: e.key.clone(), value: e.value.clone() })
-            }
-            (found, out)
-        })
-        if removed {
-            if (try save_file_db(path, storage_key, snapshot)) is .Err(_) {
-                return false
+        let res = try {
+            let conn = EncryptedSqliteDb.open(path, storage_key)?
+            defer EncryptedSqliteDb.close(move conn)
+            conn.delete(key)?
+        }
+        match res {
+            .Ok(removed) => removed
+            .Err(e) => {
+                errors.with_mutex(|mut log: WriteErrorLog| {
+                    log.last_error = .Some(e)
+                    log.failure_count += 1
+                })
+                false
             }
         }
-        removed
     }
 }
 
@@ -272,7 +251,6 @@ priv fn read_u64_be(raw: [u8], pos: u64) -> u64 fails { SyncError } {
 }
 
 pub fn decode_event(raw: [u8]) -> SyncEvent fails { SyncError } {
-    // 4 magic + 1 ver + 32 author + 8 seq + 4 len = 49 bytes
     if raw.len < 49 { fail .InvalidEvent }
     if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'E' || raw[3] != 'V' { fail .InvalidEvent }
     if raw[4] != SYNC_EVENT_VERSION { fail .InvalidEvent }

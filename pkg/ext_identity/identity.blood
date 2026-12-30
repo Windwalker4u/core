@@ -3,7 +3,7 @@ namespace bloodchat.ext_identity;
 pub const PROTOCOL_ID: str = "bc/identity/1";
 pub const KEYSTORE_KEY: str = "identity/keystore/v1";
 pub const KEYSTORE_AAD: str = "bloodchat-keystore-v1";
-pub const KEYSTORE_VERSION: u8 = 2;
+pub const KEYSTORE_VERSION: u8 = 3;
 
 @derive(std.Eq, Copy)
 pub enum IdentityError {
@@ -64,6 +64,7 @@ pub linear struct IdentityRecord {
     pub public: PublicIdentity,
     priv ed25519_seed: Vec<u8>,
     priv x25519_secret: Vec<u8>,
+    priv mlkem768_secret: Vec<u8>,
     priv relay_dest_priv: Vec<u8>,
 }
 
@@ -72,11 +73,31 @@ pub fn IdentityRecord.wipe(move rec: IdentityRecord) {
         public: _,
         ed25519_seed,
         x25519_secret,
+        mlkem768_secret,
         relay_dest_priv,
     } = rec
     ed25519_seed.zeroize()
     x25519_secret.zeroize()
+    mlkem768_secret.zeroize()
     relay_dest_priv.zeroize()
+}
+
+/// Decapsulates an ML-KEM-768 ciphertext sent to `rec.public.mlkem768_pub` using the
+/// restored 2400-byte ML-KEM-768 private key, returning the 32-byte shared `SecretKey`.
+pub fn IdentityRecord.mlkem768_decap(
+    rec: IdentityRecord,
+    ciphertext: [u8; 1088],
+) -> bloodchat.crypto.SecretKey needs { bloodchat.crypto.KemBackend } fails { IdentityError } {
+    if !rec.public.has_mlkem768 || rec.mlkem768_secret.len() != 2400 {
+        fail .KeygenFailed
+    }
+    let ss = [0u8; 32]
+    let rc = bloodchat.crypto.KemBackend.decap(mut ss, ciphertext, rec.mlkem768_secret)
+    if rc != 0 {
+        std.crypto.Wipe.wipe_in_place(mut ss)
+        fail .CryptoFailed
+    }
+    bloodchat.crypto.SecretKey.take(mut ss)
 }
 
 pub fn IdentityRecord.ed25519_key(rec: IdentityRecord) -> bloodchat.crypto.SecretKey fails { IdentityError } {
@@ -124,14 +145,14 @@ priv fn copy_1184(src: [u8]) -> [u8; 1184] fails { IdentityError } {
     out
 }
 
-/// Generates a new identity with working Ed25519, X25519, and usable FIPS 203 ML-KEM-768 keys
-/// via `service Crypto` (no direct `std.crypto` calls), plus a canonical `.b32.i2p` blind-relay
-/// address derived from `relay_dest_pub`.
+/// Generates a new identity with working Ed25519, X25519, and a persistent FIPS 203 ML-KEM-768
+/// key pair (1184-byte public key + 2400-byte private key) via `service Crypto` + `KemBackend`,
+/// plus a canonical `.b32.i2p` blind-relay address derived from `relay_dest_pub`.
 pub fn IdentityRecord.generate(
     require_mlkem: bool,
     relay_dest_pub: str,
     relay_dest_priv: Vec<u8>,
-) -> IdentityRecord needs { bloodchat.crypto.Crypto } fails { IdentityError } {
+) -> IdentityRecord needs { bloodchat.crypto.Crypto, bloodchat.crypto.KemBackend } fails { IdentityError } {
     let ed_seed = bloodchat.crypto.Crypto.random_bytes(32) catch { std.os.Errno { .. } => fail .KeygenFailed }
     let x_sec = bloodchat.crypto.Crypto.random_bytes(32) catch {
         std.os.Errno { .. } => {
@@ -152,21 +173,27 @@ pub fn IdentityRecord.generate(
 
     let has_mlkem = false
     let mlkem_pub = [0u8; 1184]
+    let mlkem_sec: Vec<u8> = []
 
-    match try bloodchat.crypto.Crypto.mlkem768_keygen() {
-        .Ok(pair) => {
-            has_mlkem = true
-            mlkem_pub = pair.public_key
-            let secret = bloodchat.crypto.KemKeyPair.take_secret(move pair)
-            bloodchat.crypto.KemSecret.wipe(move secret)
-        }
-        .Err(_) => {
-            if require_mlkem {
+    if require_mlkem {
+        let coins = bloodchat.crypto.Crypto.random_bytes(64) catch {
+            std.os.Errno { .. } => {
                 ed_seed.zeroize()
                 x_sec.zeroize()
                 fail .KeygenFailed
             }
         }
+        let sk_buf = std.bytes.Bytes.zeroed(2400)
+        let rc = bloodchat.crypto.KemBackend.generate(mut mlkem_pub, mut sk_buf.slice_mut(0, 2400), coins)
+        coins.zeroize()
+        if rc != 0 {
+            sk_buf.zeroize()
+            ed_seed.zeroize()
+            x_sec.zeroize()
+            fail .KeygenFailed
+        }
+        has_mlkem = true
+        mlkem_sec = sk_buf.into_vec()
     }
 
     let relay_addr: Option<bloodchat.core.PeerAddr> = if !relay_dest_pub.is_empty() {
@@ -174,6 +201,7 @@ pub fn IdentityRecord.generate(
             _ => {
                 ed_seed.zeroize()
                 x_sec.zeroize()
+                mlkem_sec.zeroize()
                 fail .InvalidRelayAddr
             }
         }
@@ -196,6 +224,7 @@ pub fn IdentityRecord.generate(
         public,
         ed25519_seed: ed_seed,
         x25519_secret: x_sec,
+        mlkem768_secret: mlkem_sec,
         relay_dest_priv: relay_dest_priv.clone(),
     }
 }
@@ -205,7 +234,7 @@ pub fn IdentityRecord.generate(
 pub fn IdentityRecord.generate_with_sam(
     require_mlkem: bool,
     endpoint: bloodchat.i2p_relay.SamEndpoint,
-) -> IdentityRecord needs { bloodchat.crypto.Crypto, std.sys.Net } fails { IdentityError } {
+) -> IdentityRecord needs { bloodchat.crypto.Crypto, bloodchat.crypto.KemBackend, std.sys.Net } fails { IdentityError } {
     let dest = bloodchat.i2p_relay.generate_destination(endpoint) catch {
         _ => fail .InvalidRelayAddr
     }
@@ -248,6 +277,7 @@ priv fn encode_plaintext(rec: IdentityRecord) -> Vec<u8> {
     out.push_bytes(rec.public.mlkem768_pub)
     push_len_prefixed(mut out, rec.ed25519_seed)
     push_len_prefixed(mut out, rec.x25519_secret)
+    push_len_prefixed(mut out, rec.mlkem768_secret)
     push_len_prefixed(mut out, std.bytes.of_str(rec.public.relay_dest_pub))
     push_len_prefixed(mut out, rec.relay_dest_priv)
     let addr_str = if rec.public.relay_addr is .Some(a) { a.as_str() } else { "" }
@@ -265,12 +295,14 @@ priv fn decode_plaintext(plain: [u8]) -> IdentityRecord needs { bloodchat.crypto
     let pos: u64 = 1249
     let ed_seed = read_len_prefixed(plain, mut pos)?
     let x_sec = read_len_prefixed(plain, mut pos)?
+    let mlkem_sec = read_len_prefixed(plain, mut pos)?
     let relay_pub_bytes = read_len_prefixed(plain, mut pos)?
     let relay_priv = read_len_prefixed(plain, mut pos)?
     let addr_bytes = read_len_prefixed(plain, mut pos)?
     if pos != plain.len {
         ed_seed.zeroize()
         x_sec.zeroize()
+        mlkem_sec.zeroize()
         relay_priv.zeroize()
         fail .InvalidFormat
     }
@@ -278,6 +310,7 @@ priv fn decode_plaintext(plain: [u8]) -> IdentityRecord needs { bloodchat.crypto
         std.Malformed { .. } => {
             ed_seed.zeroize()
             x_sec.zeroize()
+            mlkem_sec.zeroize()
             relay_priv.zeroize()
             fail .InvalidFormat
         }
@@ -289,6 +322,7 @@ priv fn decode_plaintext(plain: [u8]) -> IdentityRecord needs { bloodchat.crypto
             std.Malformed { .. } => {
                 ed_seed.zeroize()
                 x_sec.zeroize()
+                mlkem_sec.zeroize()
                 relay_priv.zeroize()
                 fail .InvalidFormat
             }
@@ -297,6 +331,7 @@ priv fn decode_plaintext(plain: [u8]) -> IdentityRecord needs { bloodchat.crypto
             bloodchat.core.InvalidPeer {} => {
                 ed_seed.zeroize()
                 x_sec.zeroize()
+                mlkem_sec.zeroize()
                 relay_priv.zeroize()
                 fail .InvalidRelayAddr
             }
@@ -316,6 +351,7 @@ priv fn decode_plaintext(plain: [u8]) -> IdentityRecord needs { bloodchat.crypto
         },
         ed25519_seed: ed_seed,
         x25519_secret: x_sec,
+        mlkem768_secret: mlkem_sec,
         relay_dest_priv: relay_priv,
     }
 }

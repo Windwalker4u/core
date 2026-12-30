@@ -279,3 +279,173 @@ test "DM envelope decoder fuzzing with std.Tape never panics" (_seed: u64, mut t
     }
     assert true
 }
+
+priv fn read_line_live(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let ch = std.bytes.Bytes.new()
+    loop {
+        ch.clear()
+        let n = std.sys.Net.recv_upto(fd, mut ch, 1)?
+        if n == 0 { break }
+        let b = ch.view_of()[0]
+        buf.push_byte(b)
+        if b == '\n' { break }
+    }
+    match try buf.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn read_all_live(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+        if n == 0 { break }
+    }
+    buf.into_vec()
+}
+
+test "direct messaging falls back to a live local loopback SAMv3.3 router over real TCP/UDP sockets" {
+    provide {
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+        bloodchat.core.MemStore,
+    } {
+        let listen_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }
+        let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true })?
+        let tcp_port = std.sys.Net.local_port(listener) catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        let raw_listener = std.os.into_raw(move listener)
+
+        let udp_srv = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move udp_srv)
+        std.sys.Net.bind(udp_srv, listen_addr)?
+        let udp_port = std.sys.Net.local_port(udp_srv)?
+
+        let endpoint = bloodchat.i2p_relay.SamEndpoint.loopback_v4(tcp_port, udp_port)
+
+        let pipe = std.sync.Shared.new_mutex(PipeState {
+            direct_blocked: false,
+            direct_packets: [],
+            next_stream: 0,
+        })
+        defer std.sync.Shared.release_mutex(move pipe)
+
+        let relayed = std.sync.Shared.new_mutex(Vec.new<Vec<u8>>())
+        defer std.sync.Shared.release_mutex(move relayed)
+
+        let server_done = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move server_done)
+
+        scope {
+            let server_task = fork {
+                let lfd = std.os.from_raw(raw_listener)
+                defer std.sys.Net.close_quiet(move lfd)
+
+                // Connection 1: DEST GENERATE for Alice
+                let c1 = std.sys.Net.accept(lfd)?
+                defer std.sys.Net.close_quiet(move c1)
+                let _ = read_line_live(c1)?
+                std.sys.Net.send(c1, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
+                let _ = read_line_live(c1)?
+                std.sys.Net.send(c1, "DEST REPLY PUB=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ== PRIV=UFJJVjE=\n")?
+
+                // Connection 2: DEST GENERATE for Bob
+                let c2 = std.sys.Net.accept(lfd)?
+                defer std.sys.Net.close_quiet(move c2)
+                let _ = read_line_live(c2)?
+                std.sys.Net.send(c2, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
+                let _ = read_line_live(c2)?
+                std.sys.Net.send(c2, "DEST REPLY PUB=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg== PRIV=UFJJVjI=\n")?
+
+                // Connection 3: PRIMARY + STREAM + DATAGRAM control session
+                let ctrl = std.sys.Net.accept(lfd)?
+                defer std.sys.Net.close_quiet(move ctrl)
+                let _ = read_line_live(ctrl)?
+                std.sys.Net.send(ctrl, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
+                let _ = read_line_live(ctrl)?
+                std.sys.Net.send(ctrl, "SESSION STATUS RESULT=OK DESTINATION=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n")?
+                let _ = read_line_live(ctrl)?
+                std.sys.Net.send(ctrl, "SESSION STATUS RESULT=OK\n")?
+                let _ = read_line_live(ctrl)?
+                std.sys.Net.send(ctrl, "SESSION STATUS RESULT=OK\n")?
+
+                // Connection 4: Relayed STREAM CONNECT (Alice -> Bob)
+                let s1 = std.sys.Net.accept(lfd)?
+                defer std.sys.Net.close_quiet(move s1)
+                let _ = read_line_live(s1)?
+                std.sys.Net.send(s1, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
+                let _ = read_line_live(s1)?
+                std.sys.Net.send(s1, "STREAM STATUS RESULT=OK\n")?
+                let p1 = read_all_live(s1)?
+                relayed.with_mutex(|mut v: Vec<Vec<u8>>| { v.push(p1) })
+
+                // Connection 5: Relayed STREAM CONNECT (Bob -> Alice)
+                let s2 = std.sys.Net.accept(lfd)?
+                defer std.sys.Net.close_quiet(move s2)
+                let _ = read_line_live(s2)?
+                std.sys.Net.send(s2, "HELLO REPLY RESULT=OK VERSION=3.3\n")?
+                let _ = read_line_live(s2)?
+                std.sys.Net.send(s2, "STREAM STATUS RESULT=OK\n")?
+                let p2 = read_all_live(s2)?
+                relayed.with_mutex(|mut v: Vec<Vec<u8>>| { v.push(p2) })
+                server_done.notify_all()
+            }
+
+            let client_ok: Option<bool> = try {
+                let alice_id = bloodchat.ext_identity.IdentityRecord.generate_with_sam(true, endpoint)?
+                defer bloodchat.ext_identity.IdentityRecord.wipe(move alice_id)
+                let bob_id = bloodchat.ext_identity.IdentityRecord.generate_with_sam(true, endpoint)?
+                defer bloodchat.ext_identity.IdentityRecord.wipe(move bob_id)
+
+                provide {
+                    PipeDirect(pipe),
+                    bloodchat.i2p_relay.SamRelayBackend(endpoint, "bc-live-sam", "TRANSIENT"),
+                    bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),
+                } {
+                    let init = dm_handshake_start()?
+                    let resp = dm_handshake_respond(init.hello, bob_id) catch {
+                        e => { bloodchat.core.Initiator.cancel(move init); fail e }
+                    }
+                    let done = dm_handshake_complete(move init, resp.reply, alice_id, bob_id.public) catch {
+                        e => { bloodchat.core.Responder.cancel(move resp); fail e }
+                    }
+                    let InitiatorFinish { finish_flight, session: alice } = done
+                    defer DmSession.wipe(move alice)
+                    let bob = dm_handshake_accept(move resp, finish_flight, bob_id, alice_id.public)?
+                    defer DmSession.wipe(move bob)
+
+                    // Direct route works first.
+                    let _ = alice.send_message("live-direct-1")?
+                    let d_wire = pipe.with_mutex(|mut s: PipeState| { s.direct_packets[0].clone() })
+                    assert std.bytes.eq(bob.open_message(d_wire)?.body, "live-direct-1")
+
+                    // Block direct route -> falls back to real loopback TCP SAMv3.3 router in both directions.
+                    pipe.with_mutex(|mut s: PipeState| { s.direct_blocked = true })
+                    let _ = alice.send_message("live-i2p-a2b")?
+                    let _ = bob.send_message("live-i2p-b2a")?
+
+                    assert server_done.wait_timeout(5000000000)
+
+                    let r_a2b = relayed.with_mutex(|mut v: Vec<Vec<u8>>| { v[0].clone() })
+                    let r_b2a = relayed.with_mutex(|mut v: Vec<Vec<u8>>| { v[1].clone() })
+                    assert std.bytes.eq(bob.open_message(r_a2b)?.body, "live-i2p-a2b")
+                    assert std.bytes.eq(alice.open_message(r_b2a)?.body, "live-i2p-b2a")
+                    true
+                }
+            }
+            if client_ok is .Some(_) {
+                let _ = std.tasks.Task.join(move server_task)?
+            } else {
+                std.tasks.Task.cancel(move server_task)
+                assert false
+            }
+        }
+    }
+}

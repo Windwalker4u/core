@@ -49,10 +49,27 @@ test "generate, encrypt, persist, reload, and verify Ed25519, X25519, usable ML-
         let loaded_addr = if loaded.public.relay_addr is .Some(a) { a.as_str() } else { "" }
         assert loaded_addr == expected_b32.as_str()
 
-        // Verify restored ML-KEM-768 public key accepts real FIPS 203 encapsulation.
+        // Verify restored ML-KEM-768 private key decapsulates a ciphertext sent to the saved public key
+        // and recovers the exact same 32-byte shared secret.
         let enc = bloodchat.crypto.Crypto.mlkem768_encap(loaded.public.mlkem768_pub)?
-        let enc_ss = bloodchat.crypto.Encapsulation.take_shared(move enc)
-        bloodchat.crypto.SecretKey.wipe(move enc_ss)
+        let kem_ct = enc.ciphertext
+        let sender_ss = bloodchat.crypto.Encapsulation.take_shared(move enc)
+        defer bloodchat.crypto.SecretKey.wipe(move sender_ss)
+
+        let receiver_ss = loaded.mlkem768_decap(kem_ct)?
+        defer bloodchat.crypto.SecretKey.wipe(move receiver_ss)
+
+        let kem_nonce = [9u8; 12]
+        let kem_sealed = bloodchat.crypto.Crypto.aead_seal(sender_ss, kem_nonce, "mlkem-roundtrip", "pq-secret-msg")?
+        let kem_opened = bloodchat.crypto.Crypto.aead_open(receiver_ss, kem_nonce, "mlkem-roundtrip", kem_sealed)?
+        assert std.bytes.eq(kem_opened, "pq-secret-msg")
+
+        // Flipping a bit in the ML-KEM ciphertext must yield a different shared secret (implicit rejection).
+        let bad_ct = kem_ct
+        bad_ct[0] = bad_ct[0] ^ 1u8
+        let wrong_ss = loaded.mlkem768_decap(bad_ct)?
+        defer bloodchat.crypto.SecretKey.wipe(move wrong_ss)
+        assert (try bloodchat.crypto.Crypto.aead_open(wrong_ss, kem_nonce, "mlkem-roundtrip", kem_sealed)) is .Err(_)
 
         // Verify real Ed25519 public key against a signature produced by the reopened secret key.
         let ed_sk = loaded.ed25519_key()?
@@ -91,8 +108,14 @@ test "generate, encrypt, persist, reload, and verify Ed25519, X25519, usable ML-
     }
 }
 
+priv layer FailingKemBackend(): bloodchat.crypto.KemBackend {
+    fn generate(mut _pk: [u8], mut _sk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn encap(mut _ct: [u8], mut _ss: [u8], _pk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn decap(mut _ss: [u8], _ct: [u8], _sk: [u8]) -> i32 { -1 }
+}
+
 test "generate fails closed when ML-KEM-768 is required but unavailable" {
-    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } {
+    provide { std.sys.Random.Fixed, FailingKemBackend, bloodchat.crypto.Crypto.PureBlood } {
         if (try IdentityRecord.generate(true, "", [])) is .Ok(unexpected) {
             IdentityRecord.wipe(move unexpected)
             assert false
@@ -102,7 +125,7 @@ test "generate fails closed when ML-KEM-768 is required but unavailable" {
 }
 
 test "generate rejects invalid I2P destination base64" {
-    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } {
+    provide { std.sys.Random.Fixed, FailingKemBackend, bloodchat.crypto.Crypto.PureBlood } {
         if (try IdentityRecord.generate(false, "not valid base64!!!", [])) is .Ok(unexpected) {
             IdentityRecord.wipe(move unexpected)
             assert false
@@ -112,7 +135,7 @@ test "generate rejects invalid I2P destination base64" {
 }
 
 test "TOFU fingerprint verification trusts first use, matches repeat, and flags key change" {
-    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
+    provide { std.sys.Random.Fixed, FailingKemBackend, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
         let rec = IdentityRecord.generate(false, "", [])?
         defer IdentityRecord.wipe(move rec)
 
