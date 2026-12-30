@@ -1,70 +1,50 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" width="960" height="410" role="img" aria-label="SSH console showing BloodChat Core sans-IO runtime pipeline and verification trace">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-label="Technical schematic showing BloodChat Core sans-IO runtime pipeline and verification architecture">
   <defs>
     <style>
-      .frame { fill: #050506; stroke: #27272a; stroke-width: 1.5; }
-      .bar { fill: #0c0c0e; }
-      .sep { stroke: #27272a; stroke-width: 1; }
-      .box { fill: #0a0a0c; stroke: #3f3f46; stroke-width: 1.3; rx: 6; }
-      .box-r { fill: #140708; stroke: #b91c1c; stroke-width: 1.4; rx: 5; }
-      .box-w { fill: #0d0d10; stroke: #d4d4d8; stroke-width: 1.2; rx: 5; }
-      .title { fill: #d4d4d8; font: 600 11.5px ui-monospace, "Cascadia Mono", "Consolas", Menlo, monospace; }
-      .mono { font: 500 11.5px ui-monospace, "Cascadia Mono", "Consolas", "Liberation Mono", Menlo, monospace; }
-      .sm { font: 500 10px ui-monospace, "Cascadia Mono", "Consolas", "Liberation Mono", Menlo, monospace; }
+      .bg { fill: #050506; stroke: #27272e; stroke-width: 1; }
+      .bar { fill: #09090c; }
+      .sep { stroke: #1e1e24; stroke-width: 1; }
+      .card { fill: #0a0a0d; stroke: #3f3f46; stroke-width: 1; }
+      .card-r { fill: #120708; stroke: #dc2626; stroke-width: 1; }
+      .sub-w { fill: #0e0e12; stroke: #27272e; stroke-width: 1; }
+      .sub-r { fill: #120708; stroke: #b91c1c; stroke-width: 1; }
+      .hdr { fill: #a1a1aa; font: 600 11px ui-monospace, "Cascadia Mono", "Consolas", Menlo, monospace; }
+      .mono { font: 500 11.5px ui-monospace, "Cascadia Mono", "Consolas", Menlo, monospace; }
+      .sm { font: 500 10px ui-monospace, "Cascadia Mono", "Consolas", Menlo, monospace; }
+      .xs { font: 600 9.5px ui-monospace, "Cascadia Mono", "Consolas", Menlo, monospace; }
       .w { fill: #ffffff; }
       .b { fill: #ffffff; font-weight: 700; }
-      .r { fill: #dc2626; font-weight: 700; }
+      .r { fill: #ef4444; font-weight: 700; }
       .m { fill: #a1a1aa; }
       .d { fill: #71717a; }
-      .wire { fill: none; stroke: #27272a; stroke-width: 2; }
-      .w-red { fill: none; stroke: #dc2626; stroke-width: 2; stroke-dasharray: 5 9; animation: flow 1.5s linear infinite; }
-      .w-white { fill: none; stroke: #e4e4e7; stroke-width: 1.8; stroke-dasharray: 4 9; animation: flow 1.3s linear infinite; }
-      .ln { opacity: 0; animation: stepIn 0.22s ease-out forwards; }
-      .s1 { animation-delay: 0.15s; }
-      .s2 { animation-delay: 0.70s; }
-      .s3 { animation-delay: 1.25s; }
-      .s4 { animation-delay: 1.80s; }
-      .s5 { animation-delay: 2.35s; }
-      .cur { fill: #dc2626; animation: blink 1s steps(1, end) infinite; }
+      .wire { fill: none; stroke: #23232a; stroke-width: 1.25; }
+      .w-red { fill: none; stroke: #dc2626; stroke-width: 1.4; stroke-dasharray: 5 9; animation: flow 1.5s linear infinite; }
+      .w-white { fill: none; stroke: #d4d4d8; stroke-width: 1.3; stroke-dasharray: 4 8; animation: flow 1.35s linear infinite; }
       @keyframes flow {
         from { stroke-dashoffset: 28; }
         to { stroke-dashoffset: 0; }
       }
-      @keyframes stepIn {
-        from { opacity: 0; transform: translateY(2px); }
-        to { opacity: 1; transform: translateY(0); }
-      }
-      @keyframes blink {
-        0%, 49% { opacity: 1; }
-        50%, 100% { opacity: 0; }
-      }
       @media (prefers-reduced-motion: reduce) {
         .w-red, .w-white { animation: none; }
-        .ln { opacity: 1; animation: none; }
-        .cur { opacity: 1; animation: none; }
       }
     </style>
-    <path id="c-12-top" d="M 296 126 L 344 126" />
-    <path id="c-12-bot" d="M 296 176 L 344 176" />
-    <path id="c-23-top" d="M 616 126 L 664 126" />
-    <path id="c-23-bot" d="M 616 176 L 664 176" />
+    <path id="c-12-top" d="M 296 116 L 344 116" />
+    <path id="c-12-bot" d="M 296 168 L 344 168" />
+    <path id="c-23-top" d="M 616 116 L 664 116" />
+    <path id="c-23-bot" d="M 616 168 L 664 168" />
   </defs>
 
-  <!-- SSH Window -->
-  <rect class="frame" x="1" y="1" width="958" height="408" rx="8" />
-  <rect class="bar" x="2" y="2" width="956" height="34" rx="7" />
-  <line class="sep" x1="2" y1="36" x2="958" y2="36" />
+  <!-- Outer Sharp Frame -->
+  <rect class="bg" x="0.5" y="0.5" width="959" height="399" />
+  <rect x="0" y="0" width="960" height="2" fill="#dc2626" />
+  <rect class="bar" x="1" y="2" width="958" height="32" />
+  <line class="sep" x1="1" y1="34.5" x2="959" y2="34.5" />
 
-  <!-- SSH Header -->
-  <rect x="16" y="12" width="10" height="10" rx="2" fill="#dc2626" />
-  <rect x="32" y="12" width="10" height="10" rx="2" fill="#3f3f46" />
-  <rect x="48" y="12" width="10" height="10" rx="2" fill="#27272a" />
-  <text x="72" y="21.5" class="title">ssh dev@bloodchat.core — sans-io runtime pipeline (blood v0.0.25)</text>
-  <text x="940" y="21.5" text-anchor="end" class="mono r">SANS-IO</text>
+  <!-- Minimal Technical Header -->
+  <text x="24" y="22" class="hdr"><tspan class="w">bloodchat-core</tspan><tspan class="d"> :: </tspan>sans-io runtime pipeline (blood v0.0.28+)</text>
+  <text x="936" y="22" text-anchor="end" class="xs d">ZERO DIRECT OS I/O</text>
 
-  <!-- Command Prompt -->
-  <text x="24" y="58" class="mono"><tspan class="r">dev@core</tspan><tspan class="d">:</tspan><tspan class="w">~/bloodchat</tspan><tspan class="d">$ </tspan><tspan class="w">blood test --simnet --seed 42 --verify-leaks</tspan></text>
-
-  <!-- Connecting Wires between 3 stages -->
+  <!-- Stage Connectors -->
   <use href="#c-12-top" class="wire" />
   <use href="#c-12-top" class="w-red" />
   <use href="#c-12-bot" class="wire" />
@@ -75,85 +55,74 @@
   <use href="#c-23-bot" class="wire" />
   <use href="#c-23-bot" class="w-white" />
 
-  <!-- Stage 1: Host Services (provide) -->
-  <g transform="translate(24, 78)">
-    <rect class="box" width="272" height="168" />
-    <text x="136" y="22" text-anchor="middle" class="mono b">01 · HOST SERVICES</text>
-    <text x="136" y="37" text-anchor="middle" class="sm d">injected via Blood `provide`</text>
+  <!-- Sharp Packet Indicators -->
+  <rect x="-3" y="-3" width="6" height="6" fill="#dc2626">
+    <animateMotion dur="1.15s" repeatCount="indefinite"><mpath href="#c-12-top" /></animateMotion>
+  </rect>
+  <rect x="-3" y="-3" width="6" height="6" fill="#ffffff">
+    <animateMotion dur="1.35s" repeatCount="indefinite"><mpath href="#c-12-bot" /></animateMotion>
+  </rect>
+  <rect x="-3" y="-3" width="6" height="6" fill="#dc2626">
+    <animateMotion dur="1.15s" begin="0.4s" repeatCount="indefinite"><mpath href="#c-23-top" /></animateMotion>
+  </rect>
+  <rect x="-3" y="-3" width="6" height="6" fill="#ffffff">
+    <animateMotion dur="1.35s" begin="0.4s" repeatCount="indefinite"><mpath href="#c-23-bot" /></animateMotion>
+  </rect>
 
-    <rect x="12" y="48" width="248" height="32" class="box-r" />
-    <text x="136" y="68" text-anchor="middle" class="sm w"><tspan class="r">Crypto</tspan> · std.crypto / OpenSSL 3.5+</text>
+  <!-- Stage 1: Host Services -->
+  <g transform="translate(24, 58)">
+    <rect class="card" width="272" height="176" />
+    <text x="136" y="22" text-anchor="middle" class="mono b">01  HOST SERVICES</text>
+    <text x="136" y="38" text-anchor="middle" class="sm d">injected via Blood provide</text>
 
-    <rect x="12" y="88" width="248" height="32" class="box-w" />
-    <text x="136" y="108" text-anchor="middle" class="sm w">Transport · pkg/p2p + pkg/i2p_relay</text>
+    <rect x="12" y="50" width="248" height="34" class="sub-r" />
+    <text x="136" y="71" text-anchor="middle" class="sm w"><tspan class="r">Crypto</tspan> · std.crypto / OpenSSL 3.5+</text>
 
-    <rect x="12" y="128" width="248" height="30" class="box" />
-    <text x="136" y="147" text-anchor="middle" class="sm m">Store · pkg/bsqlite / MemStore</text>
+    <rect x="12" y="92" width="248" height="34" class="sub-w" />
+    <text x="136" y="113" text-anchor="middle" class="sm w">Transport · pkg/p2p + pkg/i2p_relay</text>
+
+    <rect x="12" y="134" width="248" height="30" class="sub-w" />
+    <text x="136" y="153" text-anchor="middle" class="sm m">Store · pkg/bsqlite / MemStore</text>
   </g>
 
-  <!-- Stage 2: bloodchat-core Microkernel -->
-  <g transform="translate(344, 78)">
-    <rect class="box-r" width="272" height="168" />
-    <text x="136" y="22" text-anchor="middle" class="mono r">02 · bloodchat-core</text>
-    <text x="136" y="37" text-anchor="middle" class="sm m">zero direct OS I/O · linear keys</text>
+  <!-- Stage 2: bloodchat-core -->
+  <g transform="translate(344, 58)">
+    <rect class="card-r" width="272" height="176" />
+    <text x="136" y="22" text-anchor="middle" class="mono r">02  bloodchat-core</text>
+    <text x="136" y="38" text-anchor="middle" class="sm m">sans-I/O · linear sockets &amp; keys</text>
 
-    <rect x="12" y="48" width="248" height="32" class="box-w" />
-    <text x="136" y="68" text-anchor="middle" class="sm b">PQNoise_XX (X25519 + ML-KEM-768)</text>
+    <rect x="12" y="50" width="248" height="34" class="sub-w" />
+    <text x="136" y="71" text-anchor="middle" class="sm b">PQNoise_XX (X25519MLKEM768)</text>
 
-    <rect x="12" y="88" width="248" height="32" class="box" />
-    <text x="136" y="108" text-anchor="middle" class="sm w">Reliable Streams + UDP Datagrams</text>
+    <rect x="12" y="92" width="248" height="34" class="sub-w" />
+    <text x="136" y="113" text-anchor="middle" class="sm w">Reliable Streams + UDP Datagrams</text>
 
-    <rect x="12" y="128" width="248" height="30" class="box" />
-    <text x="136" y="147" text-anchor="middle" class="sm m">ExtensionRegistry (protocol mux)</text>
+    <rect x="12" y="134" width="248" height="30" class="sub-w" />
+    <text x="136" y="153" text-anchor="middle" class="sm m">ExtensionRegistry (protocol mux)</text>
   </g>
 
   <!-- Stage 3: Extensions & Host Targets -->
-  <g transform="translate(664, 78)">
-    <rect class="box" width="272" height="168" />
-    <text x="136" y="22" text-anchor="middle" class="mono b">03 · EXTENSIONS &amp; ABI</text>
-    <text x="136" y="37" text-anchor="middle" class="sm d">composable opt-in modules</text>
+  <g transform="translate(664, 58)">
+    <rect class="card" width="272" height="176" />
+    <text x="136" y="22" text-anchor="middle" class="mono b">03  EXTENSIONS &amp; ABI</text>
+    <text x="136" y="38" text-anchor="middle" class="sm d">composable opt-in modules</text>
 
-    <rect x="12" y="48" width="248" height="32" class="box-w" />
-    <text x="136" y="68" text-anchor="middle" class="sm w">identity · dm · rooms · sync · files</text>
+    <rect x="12" y="50" width="248" height="34" class="sub-w" />
+    <text x="136" y="71" text-anchor="middle" class="sm w">identity · dm · rooms · sync · files</text>
 
-    <rect x="12" y="88" width="248" height="32" class="box-r" />
-    <text x="136" y="108" text-anchor="middle" class="sm w"><tspan class="r">ext-media</tspan> · SFrame RFC 9605 A/V</text>
+    <rect x="12" y="92" width="248" height="34" class="sub-r" />
+    <text x="136" y="113" text-anchor="middle" class="sm w"><tspan class="r">ext-media</tspan> · SFrame RFC 9605 A/V</text>
 
-    <rect x="12" y="128" width="248" height="30" class="box" />
-    <text x="136" y="147" text-anchor="middle" class="sm m">Native Blood · C ABI (bloodchat.h)</text>
+    <rect x="12" y="134" width="248" height="30" class="sub-w" />
+    <text x="136" y="153" text-anchor="middle" class="sm m">Native Blood · C ABI (bloodchat.h)</text>
   </g>
 
-  <!-- Animated Packet Dots -->
-  <rect x="-3.5" y="-3.5" width="7" height="7" rx="1.5" fill="#dc2626">
-    <animateMotion dur="1.1s" repeatCount="indefinite"><mpath href="#c-12-top" /></animateMotion>
-  </rect>
-  <rect x="-3.5" y="-3.5" width="7" height="7" rx="1.5" fill="#ffffff">
-    <animateMotion dur="1.3s" repeatCount="indefinite"><mpath href="#c-12-bot" /></animateMotion>
-  </rect>
-  <rect x="-3.5" y="-3.5" width="7" height="7" rx="1.5" fill="#dc2626">
-    <animateMotion dur="1.1s" begin="0.4s" repeatCount="indefinite"><mpath href="#c-23-top" /></animateMotion>
-  </rect>
-  <rect x="-3.5" y="-3.5" width="7" height="7" rx="1.5" fill="#ffffff">
-    <animateMotion dur="1.3s" begin="0.4s" repeatCount="indefinite"><mpath href="#c-23-bot" /></animateMotion>
-  </rect>
-
-  <!-- Verification Output Trace -->
-  <line class="sep" x1="24" y1="264" x2="936" y2="264" />
-  <g class="mono" transform="translate(24, 286)">
-    <g class="ln s1">
-      <text x="0" y="0"><tspan class="d">00.00ms </tspan><tspan class="r">[SIMNET] </tspan><tspan class="m">25 virtual peers booted (seed=42) | DirectThenI2pRelay active</tspan></text>
-    </g>
-    <g class="ln s2">
-      <text x="0" y="21"><tspan class="d">00.14ms </tspan><tspan class="b">[CRYPTO] </tspan><tspan class="m">PQNoise_XX vectors PASS | ML-KEM-768 + X25519 hybrid verified</tspan></text>
-    </g>
-    <g class="ln s3">
-      <text x="0" y="42"><tspan class="d">00.22ms </tspan><tspan class="b">[VERIFY] </tspan><tspan class="m">pkg/verify model check PASS | DAG convergence &amp; revoke proven</tspan></text>
-    </g>
-    <g class="ln s4">
-      <text x="0" y="63"><tspan class="d">00.28ms </tspan><tspan class="r">[GATES]  </tspan><tspan class="w">blood test / check / lint PASS</tspan><tspan class="m"> | clearnet_leaks=0 | hot_allocs=0</tspan></text>
-    </g>
-    <g class="ln s5">
-      <text x="0" y="88"><tspan class="r">dev@core</tspan><tspan class="d">:</tspan><tspan class="w">~/bloodchat</tspan><tspan class="d">$ </tspan><tspan class="cur">█</tspan></text>
-    </g>
+  <!-- Verification Guarantees -->
+  <line class="sep" x1="24" y1="258.5" x2="936" y2="258.5" />
+  <g class="mono" transform="translate(24, 284)">
+    <text x="0" y="0"><tspan class="r">SIMNET </tspan><tspan class="m">Deterministic offline multi-node simulation across DirectThenI2pRelay &amp; I2pRelayOnly.</tspan></text>
+    <text x="0" y="24"><tspan class="r">FUZZ   </tspan><tspan class="m">std.Tape property fuzzing on wire &amp; SAMv3.3 parsers · @budget(max_heap_allocs: 0).</tspan></text>
+    <text x="0" y="48"><tspan class="r">VERIFY </tspan><tspan class="m">pkg/verify model checking for Merkle DAG convergence and member revocation.</tspan></text>
+    <text x="0" y="72"><tspan class="r">GATES  </tspan><tspan class="w">blood test · blood check · blood lint · blood build --release</tspan><tspan class="d"> (clearnet_leaks=0)</tspan></text>
   </g>
 </svg>
