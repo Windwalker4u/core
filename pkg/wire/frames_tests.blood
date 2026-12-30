@@ -1,0 +1,80 @@
+namespace bloodchat.wire;
+
+@budget(max_heap_allocs: 0)
+priv fn stream(src: [u8]) -> [u8] from { src } fails { FrameError } {
+    decode_stream(src, 0x1234)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn packet(src: [u8], mut nonce: u64) -> [u8] from { src } fails { FrameError } {
+    decode_datagram(src, 0x1234, mut nonce)?
+}
+
+test "stream reads one frame at a time and waits for missing bytes" {
+    let src = [0x12u8, 0x34, 0, 6, 65, 66, 0x12, 0x34, 0, 4]
+    for n in 0..6 {
+        assert (try stream(src[..n])) is .Err(.Incomplete)
+    }
+    let body = stream(src)?
+    assert std.bytes.eq(body, "AB")
+    assert stream(src[STREAM_HEADER + body.len..])?.len == 0
+    assert (try stream([0x12u8, 0x34, 0, 3])) is .Err(.InvalidLength)
+    assert (try decode_stream(src, 0x4321)) is .Err(.WrongSuite)
+    let out = [0u8; 6]
+    assert encode_stream(0x1234, "AB", mut out)? == 6
+    assert std.bytes.eq(out, src[..6])
+}
+
+test "datagrams preserve network byte order and reject extra or missing bytes" {
+    let src = [0x12u8, 0x34, 0, 13, 1, 2, 3, 4, 5, 6, 7, 8, 65, 0]
+    let nonce = 99u64
+    for n in 0..13 {
+        assert (try packet(src[..n], mut nonce)) is .Err(.Incomplete)
+    }
+    assert (try packet(src, mut nonce)) is .Err(.InvalidLength)
+    assert (try packet([0x12u8, 0x34, 0, 11], mut nonce)) is .Err(.InvalidLength)
+    assert (try decode_datagram(src, 1, mut nonce)) is .Err(.WrongSuite)
+    assert nonce == 99
+    assert std.bytes.eq(packet(src[..13], mut nonce)?, "A")
+    assert nonce == 0x0102030405060708
+    let out = [0u8; 13]
+    assert encode_datagram(0x1234, nonce, "A", mut out)? == 13
+    assert std.bytes.eq(out, src[..13])
+}
+
+test "bounds are checked before writing either header" {
+    let small = [42u8; 4]
+    assert (try encode_stream(1, "a", mut small)) is .Err(.NoSpace)
+    assert (try encode_datagram(1, 0, "", mut small)) is .Err(.NoSpace)
+    assert std.bytes.eq(small, [42u8; 4])
+    let data = std.bytes.Bytes.zeroed(MAX_FRAME + 1)
+    let out = std.bytes.Bytes.zeroed(MAX_FRAME)
+    let nonce = 0u64
+    assert (try packet(data, mut nonce)) is .Err(.TooLarge)
+    let s = MAX_FRAME - STREAM_HEADER
+    let d = MAX_FRAME - DATAGRAM_HEADER
+    assert (try encode_stream(1, data.view_of()[..s + 1], mut small)) is .Err(.TooLarge)
+    assert (try encode_datagram(1, 0, data.view_of()[..d + 1], mut small)) is .Err(.TooLarge)
+    assert encode_stream(0x1234, data.view_of()[..s], mut out.slice_mut(0, MAX_FRAME))? == MAX_FRAME
+    assert stream(out)?.len == s
+    assert encode_datagram(0x1234, 0xffffffffffffffff, data.view_of()[..d], mut out.slice_mut(0, MAX_FRAME))? == MAX_FRAME
+    assert packet(out, mut nonce)?.len == d
+    assert nonce == 0xffffffffffffffff
+}
+
+test "arbitrary input and round trips" (seed: u64, mut t: std.Tape) {
+    let data = t.bytes(512)
+    let nonce = 0u64
+    let _ = try stream(data)
+    let _ = try packet(data, mut nonce)
+    let out = [0u8; 524]
+    let n = encode_stream(0x1234, data, mut out)?
+    assert std.bytes.eq(stream(out[..n])?, data)
+    let m = encode_datagram(0x1234, seed, data, mut out)?
+    assert std.bytes.eq(packet(out[..m], mut nonce)?, data)
+    assert nonce == seed
+    out[2] = t.pick(256).to_u8()
+    out[3] = t.pick(256).to_u8()
+    let _ = try stream(out[..m])
+    let _ = try packet(out[..m], mut nonce)
+}

@@ -1,0 +1,56 @@
+namespace bloodchat.wire;
+
+// Network byte order. The suite identifies the protocol version.
+// Length includes the header and (for datagrams) the sequence nonce.
+pub const MAX_FRAME: u64 = 65535
+pub const STREAM_HEADER: u64 = 4
+pub const DATAGRAM_HEADER: u64 = 12
+
+@derive(Copy, Eq)
+pub enum FrameError { Incomplete, WrongSuite, InvalidLength, TooLarge, NoSpace }
+
+priv fn write_header(suite: u16, header: u64, payload: [u8], mut dst: [u8]) -> u64 fails { FrameError } {
+    if payload.len > MAX_FRAME - header { fail .TooLarge }
+    let size = header + payload.len
+    if dst.len < size { fail .NoSpace }
+    std.bytes.store_u16_be_slice(mut dst, 0, suite)
+    std.bytes.store_u16_be_slice(mut dst, 2, size.to_u16())
+    for i in 0..payload.len { dst[header + i] = payload[i] }
+    size
+}
+
+pub fn encode_stream(suite: u16, payload: [u8], mut dst: [u8]) -> u64 fails { FrameError } {
+    write_header(suite, STREAM_HEADER, payload, mut dst)?
+}
+
+pub fn encode_datagram(suite: u16, nonce: u64, payload: [u8], mut dst: [u8]) -> u64 fails { FrameError } {
+    let size = write_header(suite, DATAGRAM_HEADER, payload, mut dst)?
+    std.bytes.store_u64_be_slice(mut dst, STREAM_HEADER, nonce)
+    size
+}
+
+priv fn frame_size(src: [u8], suite: u16, header: u64) -> u64 fails { FrameError } {
+    if src.len < STREAM_HEADER { fail .Incomplete }
+    if std.bytes.load_u16_be(src, 0) != suite { fail .WrongSuite }
+    let size = std.bytes.load_u16_be(src, 2).to_u64()
+    if size < header { fail .InvalidLength }
+    if src.len < size { fail .Incomplete }
+    size
+}
+
+/// Returns a borrowed payload. Advance by STREAM_HEADER + payload.len.
+/// Incomplete means the caller can buffer more bytes and retry.
+pub fn decode_stream(src: [u8], suite: u16) -> [u8] from { src } fails { FrameError } {
+    let size = frame_size(src, suite, STREAM_HEADER)?
+    src[STREAM_HEADER..size]
+}
+
+/// Exactly one frame per packet. Nonce ordering and replay checks belong
+/// to the authenticated session, so out-of-order packets can be decoded.
+pub fn decode_datagram(src: [u8], suite: u16, mut nonce: u64) -> [u8] from { src } fails { FrameError } {
+    if src.len > MAX_FRAME { fail .TooLarge }
+    let size = frame_size(src, suite, DATAGRAM_HEADER)?
+    if size != src.len { fail .InvalidLength }
+    nonce = std.bytes.load_u64_be(src, STREAM_HEADER)
+    src[DATAGRAM_HEADER..size]
+}
