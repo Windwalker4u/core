@@ -36,9 +36,8 @@ jobs:
           echo "$BLOOD_SHA256  $archive" | sha256sum --check
           mkdir toolchain
           tar -xzf "$archive" -C toolchain
-          compiler=$(find "$PWD/toolchain" -type f -path '*/bin/blood' -print -quit)
-          "$compiler" --version
-          dirname "$compiler" >> "$GITHUB_PATH"
+          ./toolchain/blood --version
+          echo "$PWD/toolchain" >> "$GITHUB_PATH"
 
       - name: Check workspace
         run: blood check
