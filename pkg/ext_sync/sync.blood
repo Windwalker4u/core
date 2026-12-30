@@ -1,0 +1,276 @@
+namespace bloodchat.ext_sync;
+
+pub const PROTOCOL_ID: str = "bc/sync/1";
+pub const SYNC_EVENT_VERSION: u8 = 1;
+pub const STORE_AAD_PREFIX: str = "bloodchat-sync-store-v1:";
+
+@derive(Copy, std.Eq)
+pub enum SyncError {
+    InvalidEvent,
+    ReplayDetected,
+    CryptoFailed,
+    StoreCorrupt,
+    TransportFailed,
+}
+
+/// Encrypted wrapping `service Store` layer: encrypts every stored value at rest with
+/// ChaCha20-Poly1305 and key-bound AAD before delegating to the underlying storage backend
+/// (e.g. `pkg/bsqlite` or `MemStore`).
+pub layer EncryptedStore(storage_key: [u8; 32]): bloodchat.core.Store needs { bloodchat.core.Store, bloodchat.crypto.Crypto } {
+    fn put(key: str, value: Vec<u8>) {
+        let raw = storage_key
+        let sk = bloodchat.crypto.SecretKey.take(mut raw)
+        defer bloodchat.crypto.SecretKey.wipe(move sk)
+
+        let .Ok(nonce_vec) = try bloodchat.crypto.Crypto.random_bytes(12) else { return }
+        let nonce = [0u8; 12]
+        for i in 0..12 { nonce[i] = nonce_vec[i] }
+
+        let aad = "${STORE_AAD_PREFIX}${key}"
+        let .Ok(sealed) = try bloodchat.crypto.Crypto.aead_seal(sk, nonce, aad, value) else { return }
+
+        let blob = std.bytes.Bytes.new()
+        blob.push_str("BCES")
+        blob.push_byte(1u8)
+        blob.push_bytes(nonce)
+        blob.push_bytes(sealed)
+        bloodchat.core.Store.put(key, blob.into_vec())
+    }
+
+    fn get(key: str) -> Vec<u8> fails { std.NotFound } {
+        let blob = bloodchat.core.Store.get(key)?
+        // 4 magic + 1 ver + 12 nonce + >=16 tag = 33 bytes
+        if blob.len() < 33 { fail std.NotFound {} }
+        if blob[0] != 'B' || blob[1] != 'C' || blob[2] != 'E' || blob[3] != 'S' || blob[4] != 1u8 {
+            fail std.NotFound {}
+        }
+        let nonce = [0u8; 12]
+        for i in 0..12 { nonce[i] = blob[5 + i] }
+        let ciphertext = blob[17..blob.len()]
+
+        let raw = storage_key
+        let sk = bloodchat.crypto.SecretKey.take(mut raw)
+        defer bloodchat.crypto.SecretKey.wipe(move sk)
+
+        let aad = "${STORE_AAD_PREFIX}${key}"
+        bloodchat.crypto.Crypto.aead_open(sk, nonce, aad, ciphertext) catch {
+            _ => fail std.NotFound {}
+        }
+    }
+
+    fn delete(key: str) -> bool {
+        bloodchat.core.Store.delete(key)
+    }
+}
+
+pub struct SyncEvent {
+    pub author: bloodchat.core.NodeId,
+    pub seq: u64,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_event(ev: SyncEvent) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("BCEV")
+    out.push_byte(SYNC_EVENT_VERSION)
+    out.push_bytes(ev.author.bytes)
+    out.push_u64_be(ev.seq)
+    out.push_u32_be(ev.payload.len().to_u32())
+    out.push_bytes(ev.payload)
+    out.into_vec()
+}
+
+priv fn read_u32_be(raw: [u8], pos: u64) -> u32 fails { SyncError } {
+    if pos + 4 > raw.len { fail .InvalidEvent }
+    let b0 = raw[pos].to_u32()
+    let b1 = raw[pos + 1].to_u32()
+    let b2 = raw[pos + 2].to_u32()
+    let b3 = raw[pos + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+priv fn read_u64_be(raw: [u8], pos: u64) -> u64 fails { SyncError } {
+    if pos + 8 > raw.len { fail .InvalidEvent }
+    let hi = read_u32_be(raw, pos)?.to_u64()
+    let lo = read_u32_be(raw, pos + 4)?.to_u64()
+    (hi << 32) | lo
+}
+
+pub fn decode_event(raw: [u8]) -> SyncEvent fails { SyncError } {
+    // 4 magic + 1 ver + 32 author + 8 seq + 4 len = 49 bytes
+    if raw.len < 49 { fail .InvalidEvent }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'E' || raw[3] != 'V' { fail .InvalidEvent }
+    if raw[4] != SYNC_EVENT_VERSION { fail .InvalidEvent }
+    let author_bytes = [0u8; 32]
+    for i in 0..32 { author_bytes[i] = raw[5 + i] }
+    let seq = read_u64_be(raw, 37)?
+    let plen = read_u32_be(raw, 45)?.to_u64()
+    if 49 + plen != raw.len { fail .InvalidEvent }
+    let payload: Vec<u8> = []
+    for i in 0..plen { payload.push(raw[49 + i]) }
+    SyncEvent {
+        author: bloodchat.core.NodeId { bytes: author_bytes },
+        seq,
+        payload,
+    }
+}
+
+priv fn watermark_key(author: bloodchat.core.NodeId) -> str {
+    "sync/watermark/${std.enc.hex_32(author.bytes)}"
+}
+
+priv fn event_key(author: bloodchat.core.NodeId, seq: u64) -> str {
+    "sync/event/${std.enc.hex_32(author.bytes)}/${seq}"
+}
+
+priv fn encode_u64(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(v)
+    b.into_vec()
+}
+
+/// Validates per-author monotonic `(author, seq)` watermark and persists the event in `service Store`.
+/// Rejects `seq == 0` and any `seq <= highest_seen` with `SyncError.ReplayDetected`.
+pub fn ingest_event(ev: SyncEvent) needs { bloodchat.core.Store } fails { SyncError } {
+    if ev.seq == 0 { fail .ReplayDetected }
+    let wm_key = watermark_key(ev.author)
+    let highest: u64 = match try bloodchat.core.Store.get(wm_key) {
+        .Ok(bytes) => {
+            if bytes.len() != 8 { fail .StoreCorrupt }
+            read_u64_be(bytes, 0)?
+        }
+        .Err(_) => 0
+    }
+    if ev.seq <= highest {
+        fail .ReplayDetected
+    }
+    bloodchat.core.Store.put(event_key(ev.author, ev.seq), encode_event(ev))
+    bloodchat.core.Store.put(wm_key, encode_u64(ev.seq))
+}
+
+/// Reads a previously ingested event from `service Store`.
+pub fn load_event(author: bloodchat.core.NodeId, seq: u64) -> SyncEvent needs { bloodchat.core.Store } fails { SyncError } {
+    let raw = bloodchat.core.Store.get(event_key(author, seq)) catch {
+        std.NotFound {} => fail .InvalidEvent
+    }
+    decode_event(raw)?
+}
+
+pub struct OutboundEntry {
+    pub id: u64,
+    pub peer: bloodchat.core.PeerAddr,
+    pub payload: Vec<u8>,
+}
+
+/// Persistent offline/warmup outbound queue and sync extension (`bc/sync/1`).
+pub struct SyncExtension {
+    pub next_outbox_id: u64,
+    pub pending_ids: Vec<u64>,
+    pub relay_ready: bool,
+}
+
+pub fn SyncExtension.new() -> SyncExtension {
+    SyncExtension {
+        next_outbox_id: 1,
+        pending_ids: [],
+        relay_ready: false,
+    }
+}
+
+pub fn SyncExtension.update_warmup(mut ext: SyncExtension, state: bloodchat.ext_identity.RelayWarmupState) {
+    ext.relay_ready = state.is_ready()
+}
+
+priv fn outbox_key(id: u64) -> str {
+    "sync/outbox/${id}"
+}
+
+priv fn encode_outbox(peer: bloodchat.core.PeerAddr, payload: [u8]) -> Vec<u8> {
+    let addr_bytes = std.bytes.of_str(peer.as_str())
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(addr_bytes.len().to_u32())
+    out.push_bytes(addr_bytes)
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn decode_outbox(raw: [u8]) -> (bloodchat.core.PeerAddr, Vec<u8>) fails { SyncError } {
+    let addr_len = read_u32_be(raw, 0)?.to_u64()
+    if 4 + addr_len + 4 > raw.len { fail .StoreCorrupt }
+    let addr_str = std.text.from_utf8_slice(raw[4..(4 + addr_len)]) catch {
+        std.Malformed { .. } => fail .StoreCorrupt
+    }
+    let peer = bloodchat.core.PeerAddr.parse(addr_str) catch {
+        bloodchat.core.InvalidPeer {} => fail .StoreCorrupt
+    }
+    let p_off = 4 + addr_len
+    let p_len = read_u32_be(raw, p_off)?.to_u64()
+    if p_off + 4 + p_len != raw.len { fail .StoreCorrupt }
+    let payload: Vec<u8> = []
+    for i in 0..p_len { payload.push(raw[p_off + 4 + i]) }
+    (peer, payload)
+}
+
+/// Queues an outbound payload in encrypted `service Store` (used while offline or warming up),
+/// or delivers it immediately if `relay_ready` is true.
+pub fn SyncExtension.enqueue_or_send(
+    mut ext: SyncExtension,
+    peer: bloodchat.core.PeerAddr,
+    payload: [u8],
+) -> bool needs { bloodchat.core.Store, bloodchat.core.Transport } {
+    if ext.relay_ready {
+        let sent = try {
+            let sid = bloodchat.core.Transport.open_stream(peer)?
+            bloodchat.core.Transport.send_stream(peer, sid, payload)?
+            bloodchat.core.Transport.close_stream(peer, sid)?
+            true
+        }
+        if sent is .Ok(_) {
+            return true
+        }
+    }
+    let id = ext.next_outbox_id
+    ext.next_outbox_id += 1
+    bloodchat.core.Store.put(outbox_key(id), encode_outbox(peer, payload))
+    ext.pending_ids.push(id)
+    false
+}
+
+/// Flushes queued outbound messages once the relay/transport is ready.
+/// Returns the number of messages successfully delivered.
+pub fn SyncExtension.flush_outbox(
+    mut ext: SyncExtension,
+) -> u64 needs { bloodchat.core.Store, bloodchat.core.Transport } fails { SyncError } {
+    if !ext.relay_ready { return 0 }
+    let remaining: Vec<u64> = []
+    let delivered: u64 = 0
+    for id in ext.pending_ids {
+        let key = outbox_key(id)
+        let raw = bloodchat.core.Store.get(key) catch { std.NotFound {} => continue }
+        let (peer, payload) = decode_outbox(raw)?
+        let ok = try {
+            let sid = bloodchat.core.Transport.open_stream(peer)?
+            bloodchat.core.Transport.send_stream(peer, sid, payload)?
+            bloodchat.core.Transport.close_stream(peer, sid)?
+            true
+        }
+        if ok is .Ok(_) {
+            let _ = bloodchat.core.Store.delete(key)
+            delivered += 1
+        } else {
+            remaining.push(id)
+        }
+    }
+    ext.pending_ids = remaining
+    delivered
+}
+
+impl bloodchat.core.Extension for SyncExtension {
+    fn protocol_id(_ext: SyncExtension) -> str { PROTOCOL_ID }
+    fn on_peer_connected(mut _ext: SyncExtension, _peer: bloodchat.core.NodeId) {}
+    fn on_stream_open(mut _ext: SyncExtension, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId) {}
+    fn on_stream_data(mut _ext: SyncExtension, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, _data: [u8]) {}
+    fn on_datagram(mut _ext: SyncExtension, _peer: bloodchat.core.NodeId, _data: [u8]) {}
+    fn on_tick(mut _ext: SyncExtension, _now_ns: u64) {}
+}

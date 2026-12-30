@@ -1,4 +1,8 @@
 Package {
     name: "bloodchat.i2p_relay"
     caps: []
+    test_caps: [.Net]
+    deps: [
+        Dep { name: "bloodchat.core" }
+    ]
 }

@@ -1,0 +1,112 @@
+namespace bloodchat.ext_dm;
+
+priv struct PipeState {
+    direct_blocked: bool,
+    direct_packets: Vec<Vec<u8>>,
+    relay_packets: Vec<Vec<u8>>,
+    next_stream: u64,
+}
+
+priv layer PipeDirect(st: std.sync.Shared<std.sync.Mutex<PipeState>>): bloodchat.core.Transport {
+    fn open_stream(_peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
+        let blocked = st.with_mutex(|mut s: PipeState| { s.direct_blocked })
+        if blocked { fail .Unreachable }
+        let id = st.with_mutex(|mut s: PipeState| { s.next_stream += 1; s.next_stream })
+        bloodchat.core.StreamId { value: id }
+    }
+    fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
+        let copy: Vec<u8> = []
+        for i in 0..data.len { copy.push(data[i]) }
+        st.with_mutex(|mut s: PipeState| { s.direct_packets.push(copy) })
+    }
+    fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {}
+    fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {}
+}
+
+priv layer PipeRelay(st: std.sync.Shared<std.sync.Mutex<PipeState>>): bloodchat.i2p_relay.RelayBackend {
+    fn open_stream(_peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
+        let id = st.with_mutex(|mut s: PipeState| { s.next_stream += 1; 1000 + s.next_stream })
+        bloodchat.core.StreamId { value: id }
+    }
+    fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
+        let copy: Vec<u8> = []
+        for i in 0..data.len { copy.push(data[i]) }
+        st.with_mutex(|mut s: PipeState| { s.relay_packets.push(copy) })
+    }
+    fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {}
+    fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {}
+}
+
+test "two peers exchange PQ-encrypted DMs directly and seamlessly over I2P blind relay" {
+    let bob_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("b", 51)}q.b32.i2p")?
+    let alice_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("a", 51)}q.b32.i2p")?
+    let alice_id = bloodchat.core.NodeId { bytes: [1u8; 32] }
+    let bob_id = bloodchat.core.NodeId { bytes: [2u8; 32] }
+    let shared = [0x42u8; 32]
+
+    let pipe = std.sync.Shared.new_mutex(PipeState {
+        direct_blocked: false,
+        direct_packets: [],
+        relay_packets: [],
+        next_stream: 0,
+    })
+    defer std.sync.Shared.release_mutex(move pipe)
+
+    provide {
+        std.sys.Random.Fixed,
+        bloodchat.crypto.Crypto.PureBlood,
+        PipeDirect(pipe),
+        PipeRelay(pipe),
+        bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),
+    } {
+        let alice = DmSession.from_shared_secret(alice_id, bob_id, move bob_addr, true, shared)
+        defer DmSession.wipe(move alice)
+        let bob = DmSession.from_shared_secret(bob_id, alice_id, move alice_addr, false, shared)
+        defer DmSession.wipe(move bob)
+
+        // 1. Direct P2P path succeeds.
+        let _ = alice.send_message("hello direct")?
+        let direct_wire = pipe.with_mutex(|mut s: PipeState| { s.direct_packets[0].clone() })
+        let msg1 = bob.open_message(direct_wire)?
+        assert msg1.seq == 1
+        assert std.bytes.eq(msg1.body, "hello direct")
+
+        // 2. Direct P2P is now blocked -> seamlessly falls back to I2P blind relay.
+        pipe.with_mutex(|mut s: PipeState| { s.direct_blocked = true })
+        let _ = alice.send_message("hello via i2p relay")?
+        let relay_wire = pipe.with_mutex(|mut s: PipeState| { s.relay_packets[0].clone() })
+        let msg2 = bob.open_message(relay_wire)?
+        assert msg2.seq == 2
+        assert std.bytes.eq(msg2.body, "hello via i2p relay")
+
+        // 3. Replaying msg1 or msg2 must be rejected.
+        assert (try bob.open_message(direct_wire)) is .Err(.ReplayDetected)
+        assert (try bob.open_message(relay_wire)) is .Err(.ReplayDetected)
+
+        // 4. Tampering with ciphertext must fail AEAD authentication.
+        let wire3 = alice.seal_message("secret")?
+        let last = wire3.len() - 1
+        wire3[last] = wire3[last] ^ 1u8
+        assert (try bob.open_message(wire3)) is .Err(.AuthFailed)
+    }
+
+    assert pipe.with_mutex(|mut s: PipeState| { s.direct_packets.len() }) == 1
+    assert pipe.with_mutex(|mut s: PipeState| { s.relay_packets.len() }) == 1
+}
+
+test "DmExtension records protocol_id and inbound stream frames" {
+    let ext = DmExtension.new()
+    assert ext.protocol_id() == "bc/dm/1"
+    ext.on_stream_data(bloodchat.core.NodeId { bytes: [9u8; 32] }, bloodchat.core.StreamId { value: 1 }, "wire")
+    assert ext.inbox_frames.len() == 1
+}
+
+test "DM envelope decoder fuzzing with std.Tape never panics" (_seed: u64, mut t: std.Tape) {
+    let data = t.bytes(512)
+    let res = try decode_envelope(data)
+    if res is .Ok(env) {
+        assert env.version == DM_ENVELOPE_VERSION
+        assert env.ciphertext.len() >= 16
+    }
+    assert true
+}

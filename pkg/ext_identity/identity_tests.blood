@@ -1,0 +1,99 @@
+namespace bloodchat.ext_identity;
+
+test "generate, encrypt, persist, and reload identity with Argon2id + ChaCha20-Poly1305" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
+        let rec = IdentityRecord.generate(true, std.bytes.of_str("mock-i2p-dest-priv"))?
+        defer IdentityRecord.wipe(move rec)
+        let expected_node = rec.public.node_id
+        assert rec.public.has_mlkem768
+        let expected_addr = if rec.public.relay_addr is .Some(a) { a.as_str() } else { "" }
+        assert std.text.ends_with(expected_addr, ".b32.i2p")
+
+        save_encrypted(rec, "correct-horse-battery-staple", KdfParams.fast_test())?
+
+        // Wrong passphrase must fail closed.
+        if (try load_encrypted("wrong-passphrase")) is .Ok(unexpected) {
+            IdentityRecord.wipe(move unexpected)
+            assert false
+        }
+
+        // Correct passphrase restores identical public identity and relay address.
+        let loaded = load_encrypted("correct-horse-battery-staple")?
+        defer IdentityRecord.wipe(move loaded)
+        assert std.bytes.eq(loaded.public.node_id.bytes, expected_node.bytes)
+        assert loaded.public.has_mlkem768
+        let loaded_addr = if loaded.public.relay_addr is .Some(a) { a.as_str() } else { "" }
+        assert loaded_addr == expected_addr
+
+        // Tampering with stored ciphertext must fail AEAD authentication.
+        let raw = bloodchat.core.Store.get(KEYSTORE_KEY)?
+        let last = raw.len() - 1
+        raw[last] = raw[last] ^ 1u8
+        bloodchat.core.Store.put(KEYSTORE_KEY, raw)
+        if (try load_encrypted("correct-horse-battery-staple")) is .Ok(tampered) {
+            IdentityRecord.wipe(move tampered)
+            assert false
+        }
+    }
+}
+
+test "generate without ML-KEM seed still produces valid NodeId and keystore" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
+        let rec = IdentityRecord.generate(false, [])?
+        defer IdentityRecord.wipe(move rec)
+        assert !rec.public.has_mlkem768
+        assert rec.public.relay_addr is .None
+        save_encrypted(rec, "pass", KdfParams.fast_test())?
+        let loaded = load_encrypted("pass")?
+        defer IdentityRecord.wipe(move loaded)
+        assert !loaded.public.has_mlkem768
+    }
+}
+
+test "TOFU fingerprint verification trusts first use, matches repeat, and flags key change" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
+        let rec = IdentityRecord.generate(false, [])?
+        defer IdentityRecord.wipe(move rec)
+
+        let first = verify_tofu(rec.public)
+        assert first is .FirstUseTrusted { .. }
+
+        let second = verify_tofu(rec.public)
+        assert second is .VerifiedMatch { .. }
+
+        // Simulate MITM / key rotation with the same NodeId but different Ed25519 key.
+        let mutated_ed = rec.public.ed25519_pub
+        mutated_ed[0] = mutated_ed[0] ^ 0xffu8
+        let spoofed = PublicIdentity {
+            node_id: rec.public.node_id,
+            ed25519_pub: mutated_ed,
+            x25519_pub: rec.public.x25519_pub,
+            has_mlkem768: rec.public.has_mlkem768,
+            mlkem768_pub_digest: rec.public.mlkem768_pub_digest,
+            relay_addr: .None,
+        }
+        let third = verify_tofu(spoofed)
+        assert third is .Mismatch { .. }
+    }
+}
+
+test "IdentityExtension tracks I2P relay warmup state and protocol_id" {
+    let ext = IdentityExtension.new()
+    assert ext.protocol_id() == "bc/identity/1"
+    assert !ext.warmup.is_ready()
+
+    ext.set_warmup(move .Starting)
+    assert !ext.warmup.is_ready()
+
+    ext.set_warmup(move .BuildingTunnels { progress_pct: 60 })
+    assert !ext.warmup.is_ready()
+
+    let addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("a", 51)}q.b32.i2p")?
+    ext.set_warmup(move .Ready { addr })
+    assert ext.warmup.is_ready()
+
+    ext.on_peer_connected(bloodchat.core.NodeId { bytes: [1u8; 32] })
+    ext.on_tick(123456)
+    assert ext.connected_peers.len() == 1
+    assert ext.last_tick_ns == 123456
+}

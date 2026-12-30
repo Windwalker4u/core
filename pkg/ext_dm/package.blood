@@ -1,4 +1,11 @@
 Package {
     name: "bloodchat.ext_dm"
     caps: []
+    test_caps: [.Random]
+    deps: [
+        Dep { name: "bloodchat.core" }
+        Dep { name: "bloodchat.crypto" }
+        Dep { name: "bloodchat.i2p_relay" }
+        Dep { name: "bloodchat.ext_identity" }
+    ]
 }

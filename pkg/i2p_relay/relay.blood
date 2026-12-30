@@ -1,0 +1,350 @@
+namespace bloodchat.i2p_relay;
+
+/// Default SAMv3.3 TCP bridge port on loopback (`127.0.0.1:7656`).
+pub const DEFAULT_SAM_TCP_PORT: u16 = 7656;
+
+/// Default SAMv3.3 UDP datagram port on loopback (`127.0.0.1:7655`).
+pub const DEFAULT_SAM_UDP_PORT: u16 = 7655;
+
+/// Routing policy controlling how `pkg/i2p_relay` composes with a direct transport (`pkg/p2p`).
+@derive(Copy, std.Eq)
+pub enum RoutingPolicy {
+    DirectThenI2pRelay,
+    I2pRelayOnly,
+    DirectOnly,
+}
+
+/// Loopback-only SAMv3.3 bridge endpoints.
+@derive(Copy, std.Eq)
+pub struct SamEndpoint {
+    pub tcp: std.sys.SocketAddr,
+    pub udp: std.sys.SocketAddr,
+}
+
+/// Returns true only for canonical IPv4 (`127.0.0.1`) or IPv6 (`::1`) loopback addresses.
+pub fn is_loopback_addr(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, port: _ } => ip == std.sys.Ipv4Addr.LOCALHOST
+        .V6 { ip, port: _, scope_id: _ } => ip == std.sys.Ipv6Addr.LOCALHOST
+    }
+}
+
+pub fn validate_loopback(addr: std.sys.SocketAddr) fails { SamError } {
+    if !is_loopback_addr(addr) {
+        fail .NonLoopbackAddress
+    }
+}
+
+pub fn SamEndpoint.loopback_v4(tcp_port: u16, udp_port: u16) -> SamEndpoint {
+    SamEndpoint {
+        tcp: .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: tcp_port },
+        udp: .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: udp_port },
+    }
+}
+
+pub fn SamEndpoint.loopback_v6(tcp_port: u16, udp_port: u16) -> SamEndpoint {
+    SamEndpoint {
+        tcp: .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: tcp_port },
+        udp: .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: udp_port },
+    }
+}
+
+pub fn SamEndpoint.default_local() -> SamEndpoint {
+    SamEndpoint.loopback_v4(DEFAULT_SAM_TCP_PORT, DEFAULT_SAM_UDP_PORT)
+}
+
+pub fn SamEndpoint.new(tcp: std.sys.SocketAddr, udp: std.sys.SocketAddr) -> SamEndpoint fails { SamError } {
+    validate_loopback(tcp)?
+    validate_loopback(udp)?
+    SamEndpoint { tcp, udp }
+}
+
+priv fn loopback_host_str(addr: std.sys.SocketAddr) -> str {
+    match addr {
+        .V4 { ip: _, port: _ } => "127.0.0.1"
+        .V6 { ip: _, port: _, scope_id: _ } => "::1"
+    }
+}
+
+priv fn read_sam_line(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { SamError } {
+    let buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        if buf.len() >= MAX_SAM_LINE_LEN { fail .TooLarge }
+        chunk.clear()
+        let n = std.sys.Net.recv_upto(fd, mut chunk, 1) catch { std.sys.IoError { .. } => fail .IoError }
+        if n == 0 {
+            if buf.is_empty() { fail .Closed }
+            break
+        }
+        let view = chunk.view_of()
+        let b = view[0]
+        buf.push_byte(b)
+        if b == '\n' { break }
+    }
+    buf.into_vec()
+}
+
+priv fn send_sam_command(fd: std.os.Fd, cmd: SamCommand) -> SamReply needs { std.sys.Net } fails { SamError } {
+    let wire = encode_command(cmd)?
+    std.sys.Net.send(fd, wire) catch { std.sys.IoError { .. } => fail .IoError }
+    let line = read_sam_line(fd)?
+    parse_reply_line(line)?
+}
+
+/// Linear handle to an open SAMv3.3 relayed stream socket.
+/// Enforces explicit `SamStream.close(move s)` at compile time.
+pub linear struct SamStream {
+    priv fd: std.os.Fd,
+    pub peer: bloodchat.core.PeerAddr,
+}
+
+pub fn SamStream.send(stream: SamStream, data: [u8]) needs { std.sys.Net } fails { SamError } {
+    std.sys.Net.send(stream.fd, data) catch { std.sys.IoError { .. } => fail .IoError }
+}
+
+pub fn SamStream.recv_upto(stream: SamStream, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Net } fails { SamError } {
+    std.sys.Net.recv_upto(stream.fd, mut into, max_bytes) catch { std.sys.IoError { .. } => fail .IoError }
+}
+
+pub fn SamStream.close(move stream: SamStream) needs { std.sys.Net } {
+    let SamStream { fd, peer: _ } = stream
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Linear handle to an active SAMv3.3 PRIMARY session with STREAM and DATAGRAM subsessions.
+/// Enforces explicit `SamSession.close(move s)` at compile time.
+pub linear struct SamSession {
+    priv control_fd: std.os.Fd,
+    priv udp_fd: std.os.Fd,
+    pub endpoint: SamEndpoint,
+    pub primary_id: str,
+    pub stream_sub_id: str,
+    pub datagram_sub_id: str,
+    pub local_destination: str,
+    pub local_udp_port: u16,
+}
+
+/// Connects to a local loopback SAMv3.3 router and opens PRIMARY + STREAM + DATAGRAM subsessions.
+pub fn SamSession.connect(
+    endpoint: SamEndpoint,
+    primary_id: str,
+    destination: str,
+) -> SamSession needs { std.sys.Net } fails { SamError } {
+    validate_loopback(endpoint.tcp)?
+    validate_loopback(endpoint.udp)?
+
+    let control_fd = std.sys.Net.connect(endpoint.tcp, .None) catch { std.sys.IoError { .. } => fail .IoError }
+    errdefer std.sys.Net.close_quiet(move control_fd)
+
+    let hello = send_sam_command(control_fd, .Hello { min: "3.1", max: "3.3" })?
+    if hello.verb != "HELLO" || hello.subverb != "REPLY" { fail .ProtocolError }
+    hello.require_ok()?
+
+    let primary_reply = send_sam_command(control_fd, .SessionCreatePrimary {
+        id: primary_id.clone(),
+        destination: destination.clone(),
+        options: [],
+    })?
+    if primary_reply.verb != "SESSION" || primary_reply.subverb != "STATUS" { fail .ProtocolError }
+    primary_reply.require_ok()?
+    let local_destination = primary_reply.get("DESTINATION") ?? destination.clone()
+
+    let stream_sub_id = "${primary_id}-stream"
+    let stream_reply = send_sam_command(control_fd, .SessionAddStream {
+        id: stream_sub_id.clone(),
+        options: [],
+    })?
+    if stream_reply.verb != "SESSION" || stream_reply.subverb != "STATUS" { fail .ProtocolError }
+    stream_reply.require_ok()?
+
+    let family = match endpoint.udp {
+        .V4 { .. } => std.sys.IpFamily.V4
+        .V6 { .. } => std.sys.IpFamily.V6
+    }
+    let udp_fd = std.sys.Net.socket(family, .Datagram) catch { std.sys.IoError { .. } => fail .IoError }
+    errdefer std.sys.Net.close_quiet(move udp_fd)
+
+    let bind_addr = match endpoint.udp {
+        .V4 { .. } => std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }
+        .V6 { .. } => std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0 }
+    }
+    std.sys.Net.bind(udp_fd, bind_addr) catch { std.sys.IoError { .. } => fail .IoError }
+    let local_udp_port = std.sys.Net.local_port(udp_fd) catch { std.sys.IoError { .. } => fail .IoError }
+
+    let datagram_sub_id = "${primary_id}-dgram"
+    let dgram_reply = send_sam_command(control_fd, .SessionAddDatagram {
+        id: datagram_sub_id.clone(),
+        host: loopback_host_str(endpoint.udp),
+        port: local_udp_port,
+        options: [],
+    })?
+    if dgram_reply.verb != "SESSION" || dgram_reply.subverb != "STATUS" { fail .ProtocolError }
+    dgram_reply.require_ok()?
+
+    SamSession {
+        control_fd,
+        udp_fd,
+        endpoint,
+        primary_id: primary_id.clone(),
+        stream_sub_id,
+        datagram_sub_id,
+        local_destination,
+        local_udp_port,
+    }
+}
+
+/// Opens a new relayed stream to `peer` through the STREAM subsession.
+pub fn SamSession.open_stream(
+    session: SamSession,
+    peer: bloodchat.core.PeerAddr,
+) -> SamStream needs { std.sys.Net } fails { SamError } {
+    validate_loopback(session.endpoint.tcp)?
+    let fd = std.sys.Net.connect(session.endpoint.tcp, .None) catch { std.sys.IoError { .. } => fail .IoError }
+    errdefer std.sys.Net.close_quiet(move fd)
+
+    let hello = send_sam_command(fd, .Hello { min: "3.1", max: "3.3" })?
+    if hello.verb != "HELLO" || hello.subverb != "REPLY" { fail .ProtocolError }
+    hello.require_ok()?
+
+    let status = send_sam_command(fd, .StreamConnect {
+        id: session.stream_sub_id.clone(),
+        destination: peer.as_str(),
+        silent: false,
+    })?
+    if status.verb != "STREAM" || status.subverb != "STATUS" { fail .ProtocolError }
+    status.require_ok()?
+
+    let owned_peer = bloodchat.core.PeerAddr.parse(peer.as_str()) catch {
+        bloodchat.core.InvalidPeer {} => fail .ProtocolError
+    }
+    SamStream { fd, peer: owned_peer }
+}
+
+/// Sends an opaque PQ-encrypted datagram via the SAMv3.3 UDP bridge on loopback.
+pub fn SamSession.send_datagram(
+    session: SamSession,
+    peer: bloodchat.core.PeerAddr,
+    payload: [u8],
+) needs { std.sys.Net } fails { SamError } {
+    validate_loopback(session.endpoint.udp)?
+    let packet = encode_sam_datagram(session.datagram_sub_id, peer.as_str(), payload)?
+    let _ = std.sys.Net.send_to(session.udp_fd, session.endpoint.udp, packet) catch {
+        std.sys.IoError { .. } => fail .IoError
+    }
+}
+
+/// Receives one inbound SAMv3.3 datagram from the local UDP socket.
+pub fn SamSession.recv_datagram(
+    session: SamSession,
+    max_bytes: u64,
+) -> SamDatagram needs { std.sys.Net } fails { SamError } {
+    let raw = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_from(session.udp_fd, mut raw, max_bytes) catch {
+        std.sys.IoError { .. } => fail .IoError
+    }
+    parse_sam_datagram(raw.view_of())?
+}
+
+/// Closes both the SAM control and UDP sockets, consuming the linear session handle.
+pub fn SamSession.close(move session: SamSession) needs { std.sys.Net } {
+    let SamSession {
+        control_fd,
+        udp_fd,
+        endpoint: _,
+        primary_id: _,
+        stream_sub_id: _,
+        datagram_sub_id: _,
+        local_destination: _,
+        local_udp_port: _,
+    } = session
+    std.sys.Net.close_quiet(move control_fd)
+    std.sys.Net.close_quiet(move udp_fd)
+}
+
+/// Maps `SamError` into `bloodchat.core.TransportError`.
+pub fn sam_error_to_transport(e: SamError) -> bloodchat.core.TransportError {
+    match e {
+        .TooLarge => .TooLarge
+        .Closed => .Closed
+        _ => .Unreachable
+    }
+}
+
+/// Service interface for a blind relay transport backend, allowing `ComposedTransport`
+/// to pair any direct `bloodchat.core.Transport` (e.g. `pkg/p2p`) with `pkg/i2p_relay`.
+pub service RelayBackend {
+    fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError };
+    fn send_stream(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError };
+    fn close_stream(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError };
+    fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError };
+}
+
+/// Composes an inner direct `bloodchat.core.Transport` with `RelayBackend` according to `policy`:
+/// - `DirectOnly`: forwards solely to the inner direct transport.
+/// - `I2pRelayOnly`: routes exclusively through `RelayBackend` (never touches direct transport).
+/// - `DirectThenI2pRelay`: tries the inner direct transport first and falls back to `RelayBackend` on `.Unreachable`.
+pub layer ComposedTransport(policy: RoutingPolicy): bloodchat.core.Transport needs { bloodchat.core.Transport, RelayBackend } {
+    let relayed_streams: std.sync.Shared<std.sync.Mutex<Map<u64, bool>>> =
+        std.sync.Shared.new_mutex(Map.new<u64, bool>());
+
+    fn open_stream(peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
+        match policy {
+            .DirectOnly => bloodchat.core.Transport.open_stream(peer)?
+            .I2pRelayOnly => {
+                let id = RelayBackend.open_stream(peer)?
+                relayed_streams.with_mutex(|mut m: Map<u64, bool>| { m.insert(id.value, true) })
+                id
+            }
+            .DirectThenI2pRelay => {
+                try {
+                    bloodchat.core.Transport.open_stream(peer)?
+                } catch {
+                    bloodchat.core.TransportError.Unreachable => {
+                        let id = RelayBackend.open_stream(peer)?
+                        relayed_streams.with_mutex(|mut m: Map<u64, bool>| { m.insert(id.value, true) })
+                        id
+                    }
+                    e => fail e
+                }
+            }
+        }
+    }
+
+    fn send_stream(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
+        let is_relayed = relayed_streams.with_mutex(|mut m: Map<u64, bool>| {
+            (try m.get(stream.value)) is .Ok(_)
+        })
+        if policy == .I2pRelayOnly || is_relayed {
+            RelayBackend.send_stream(peer, stream, data)?
+        } else {
+            bloodchat.core.Transport.send_stream(peer, stream, data)?
+        }
+    }
+
+    fn close_stream(peer: bloodchat.core.PeerAddr, stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {
+        let is_relayed = relayed_streams.with_mutex(|mut m: Map<u64, bool>| {
+            m.remove(stream.value) is .Some(_)
+        })
+        if policy == .I2pRelayOnly || is_relayed {
+            RelayBackend.close_stream(peer, stream)?
+        } else {
+            bloodchat.core.Transport.close_stream(peer, stream)?
+        }
+    }
+
+    fn send_datagram(peer: bloodchat.core.PeerAddr, data: [u8]) fails { bloodchat.core.TransportError } {
+        match policy {
+            .DirectOnly => bloodchat.core.Transport.send_datagram(peer, data)?
+            .I2pRelayOnly => RelayBackend.send_datagram(peer, data)?
+            .DirectThenI2pRelay => {
+                try {
+                    bloodchat.core.Transport.send_datagram(peer, data)?
+                } catch {
+                    bloodchat.core.TransportError.Unreachable => RelayBackend.send_datagram(peer, data)?
+                    e => fail e
+                }
+            }
+        }
+    }
+}

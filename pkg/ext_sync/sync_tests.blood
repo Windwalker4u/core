@@ -1,0 +1,113 @@
+namespace bloodchat.ext_sync;
+
+priv layer CaptureTransport(delivered: std.sync.Shared<std.sync.Mutex<Vec<Vec<u8>>>>): bloodchat.core.Transport {
+    fn open_stream(_peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
+        bloodchat.core.StreamId { value: 1 }
+    }
+    fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
+        let copy: Vec<u8> = []
+        for i in 0..data.len { copy.push(data[i]) }
+        delivered.with_mutex(|mut v: Vec<Vec<u8>>| { v.push(copy) })
+    }
+    fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {}
+    fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {}
+}
+
+test "EncryptedStore encrypts values at rest and rejects tampering or wrong key" {
+    let key_a = [0x11u8; 32]
+    let key_b = [0x22u8; 32]
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
+        provide { EncryptedStore(key_a) } {
+            bloodchat.core.Store.put("secret/doc", std.bytes.of_str("top-secret-payload"))
+            let plain = bloodchat.core.Store.get("secret/doc")?
+            assert std.bytes.eq(plain, "top-secret-payload")
+        }
+
+        // Underlying store must hold ciphertext, not plaintext.
+        let raw = bloodchat.core.Store.get("secret/doc")?
+        assert raw.len() >= 33
+        assert raw[0] == 'B' && raw[1] == 'C' && raw[2] == 'E' && raw[3] == 'S'
+        assert !std.bytes.eq(raw, "top-secret-payload")
+
+        // Wrong key must fail closed.
+        provide { EncryptedStore(key_b) } {
+            assert (try bloodchat.core.Store.get("secret/doc")) is .Err(_)
+        }
+    }
+}
+
+test "ingest_event persists encrypted events and rejects replayed (author, seq)" {
+    let storage_key = [0x33u8; 32]
+    let alice = bloodchat.core.NodeId { bytes: [1u8; 32] }
+    let bob = bloodchat.core.NodeId { bytes: [2u8; 32] }
+
+    provide {
+        std.sys.Random.Fixed,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.core.MemStore,
+        EncryptedStore(storage_key),
+    } {
+        // seq == 0 is always rejected.
+        assert (try ingest_event(SyncEvent { author: alice, seq: 0, payload: std.bytes.of_str("zero") })) is .Err(.ReplayDetected)
+
+        ingest_event(SyncEvent { author: alice, seq: 1, payload: std.bytes.of_str("msg-1") })?
+        ingest_event(SyncEvent { author: alice, seq: 2, payload: std.bytes.of_str("msg-2") })?
+        ingest_event(SyncEvent { author: bob, seq: 1, payload: std.bytes.of_str("bob-1") })?
+
+        // Duplicate and older sequence numbers from the same author must be rejected.
+        assert (try ingest_event(SyncEvent { author: alice, seq: 2, payload: std.bytes.of_str("dup") })) is .Err(.ReplayDetected)
+        assert (try ingest_event(SyncEvent { author: alice, seq: 1, payload: std.bytes.of_str("old") })) is .Err(.ReplayDetected)
+
+        // Persisted events can be read back accurately.
+        let loaded = load_event(alice, 2)?
+        assert loaded.seq == 2
+        assert std.bytes.eq(loaded.payload, "msg-2")
+    }
+}
+
+test "outbound messages queue during warmup and flush once I2P relay is ready" {
+    let storage_key = [0x55u8; 32]
+    let peer = bloodchat.core.PeerAddr.parse("${std.text.repeat("c", 51)}q.b32.i2p")?
+    let delivered = std.sync.Shared.new_mutex(Vec.new<Vec<u8>>())
+    defer std.sync.Shared.release_mutex(move delivered)
+
+    provide {
+        std.sys.Random.Fixed,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.core.MemStore,
+        EncryptedStore(storage_key),
+        CaptureTransport(delivered),
+    } {
+        let sync = SyncExtension.new()
+        assert sync.protocol_id() == "bc/sync/1"
+        sync.update_warmup(.BuildingTunnels { progress_pct: 40 })
+
+        // Queued while warming up.
+        assert !sync.enqueue_or_send(peer, "queued-1")
+        assert !sync.enqueue_or_send(peer, "queued-2")
+        assert sync.pending_ids.len() == 2
+        assert sync.flush_outbox()? == 0
+
+        // Relay becomes ready -> flush delivers both queued messages in order.
+        let local_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("d", 51)}q.b32.i2p")?
+        sync.update_warmup(.Ready { addr: local_addr })
+        let flushed = sync.flush_outbox()?
+        assert flushed == 2
+        assert sync.pending_ids.len() == 0
+
+        // Subsequent message sends immediately.
+        assert sync.enqueue_or_send(peer, "live-3")
+    }
+
+    let count = delivered.with_mutex(|mut v: Vec<Vec<u8>>| { v.len() })
+    assert count == 3
+}
+
+test "sync event decoder fuzzing with std.Tape never panics" (_seed: u64, mut t: std.Tape) {
+    let data = t.bytes(512)
+    let res = try decode_event(data)
+    if res is .Ok(ev) {
+        assert ev.payload.len() <= data.len()
+    }
+    assert true
+}
