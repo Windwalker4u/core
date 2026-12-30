@@ -1,0 +1,72 @@
+namespace bloodchat.ext_sync;
+
+test "Bloom and Merkle prefix set reconciliation catches up 1200 missed encrypted events in <= 2 round trips with zero duplicates" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let local = ReconcileSet.new()
+        let remote = ReconcileSet.new()
+
+        // 200 shared events already stored on both peers
+        let i: u64 = 0
+        while i < 200 {
+            let id = bloodchat.crypto.Crypto.blake2s("shared-ev-${i}")
+            let ct = std.bytes.of_str("encrypted-shared-payload-${i}")
+            let _ = local.insert(EncryptedRecord { id, ciphertext: ct.clone() })
+            let _ = remote.insert(EncryptedRecord { id, ciphertext: ct })
+            i += 1
+        }
+
+        // 1,200 missed encrypted events present only on the remote sync peer
+        let j: u64 = 0
+        while j < 1200 {
+            let id = bloodchat.crypto.Crypto.blake2s("missed-ev-${j}")
+            let ct = std.bytes.of_str("encrypted-missed-payload-${j}")
+            let _ = remote.insert(EncryptedRecord { id, ciphertext: ct })
+            j += 1
+        }
+
+        assert local.len() == 200
+        assert remote.len() == 1400
+
+        let stats = reconcile_pull(mut local, remote)
+        assert stats.round_trips >= 1 && stats.round_trips <= 2
+        assert stats.events_sent == 1200
+        assert stats.duplicate_events_sent == 0
+        assert local.len() == 1400
+
+        // Verify every single missed event is now stored locally
+        let k: u64 = 0
+        while k < 1200 {
+            let id = bloodchat.crypto.Crypto.blake2s("missed-ev-${k}")
+            assert local.contains(id)
+            k += 1
+        }
+
+        // Second reconciliation when already in sync sends 0 events in 1 round trip
+        let stats2 = reconcile_pull(mut local, remote)
+        assert stats2.round_trips == 1
+        assert stats2.events_sent == 0
+        assert stats2.duplicate_events_sent == 0
+
+        // Digest wire round trip
+        let d = local.build_digest()
+        let wire = encode_reconcile_digest(d)?
+        let parsed = decode_reconcile_digest(wire)?
+        assert parsed.local_count == 1400
+        assert parsed.bucket_hashes.len() == RECONCILE_BUCKETS
+        assert parsed.bloom.might_contain(bloodchat.crypto.Crypto.blake2s("missed-ev-999"))
+    }
+}
+
+test "reconcile digest decoder fuzzing with std.Tape never panics" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.pick(256)
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..len {
+        buf.push_byte(t.draw<u8>())
+    }
+    let res = try decode_reconcile_digest(buf.view_of())
+    assert res is .Ok(_) || res is .Err(_)
+}

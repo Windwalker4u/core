@@ -1,0 +1,386 @@
+namespace bloodchat.ext_sync;
+
+pub const RECONCILE_BUCKETS: u64 = 64;
+pub const BLOOM_NUM_HASHES: u8 = 4;
+pub const MAX_BLOOM_BYTES: u64 = 65536;
+
+@derive(Copy, std.Eq)
+pub enum ReconcileError {
+    InvalidDigest,
+}
+
+/// Compact Bloom filter over 32-byte cryptographic event IDs.
+pub struct BloomFilter {
+    pub bits: Vec<u8>,
+    pub num_bits: u64,
+    pub num_hashes: u8,
+}
+
+priv fn bloom_bit_index(id: [u8; 32], h: u8, num_bits: u64) -> u64 {
+    let off = (h.to_u64() % 8) * 4
+    let v = (id[off].to_u64() << 24)
+        | (id[off + 1].to_u64() << 16)
+        | (id[off + 2].to_u64() << 8)
+        | id[off + 3].to_u64()
+    v % num_bits
+}
+
+/// Creates a compact Bloom filter sized for `expected_items` (~12 bits/item, ~0.6% FPR).
+pub fn BloomFilter.for_count(expected_items: u64) -> BloomFilter {
+    let raw_bits = expected_items * 12
+    let clamped = if raw_bits < 1024 {
+        1024u64
+    } else if raw_bits > MAX_BLOOM_BYTES * 8 {
+        MAX_BLOOM_BYTES * 8
+    } else {
+        raw_bits
+    }
+    let byte_len = (clamped + 7) / 8
+    let bits: Vec<u8> = []
+    for _ in 0..byte_len { bits.push(0u8) }
+    BloomFilter {
+        bits,
+        num_bits: byte_len * 8,
+        num_hashes: BLOOM_NUM_HASHES,
+    }
+}
+
+pub fn BloomFilter.insert(mut bf: BloomFilter, id: [u8; 32]) {
+    if bf.num_bits == 0 { return }
+    let h: u8 = 0
+    while h < bf.num_hashes {
+        let idx = bloom_bit_index(id, h, bf.num_bits)
+        let byte_idx = idx / 8
+        let bit_mask = 1u8 << (idx % 8).to_u8()
+        bf.bits[byte_idx] = bf.bits[byte_idx] | bit_mask
+        h += 1
+    }
+}
+
+pub fn BloomFilter.might_contain(bf: BloomFilter, id: [u8; 32]) -> bool {
+    if bf.num_bits == 0 || bf.bits.len() * 8 < bf.num_bits { return false }
+    let h: u8 = 0
+    while h < bf.num_hashes {
+        let idx = bloom_bit_index(id, h, bf.num_bits)
+        let byte_idx = idx / 8
+        let bit_mask = 1u8 << (idx % 8).to_u8()
+        if (bf.bits[byte_idx] & bit_mask) == 0u8 {
+            return false
+        }
+        h += 1
+    }
+    true
+}
+
+/// An encrypted event record stored for compact set reconciliation.
+pub struct EncryptedRecord {
+    pub id: [u8; 32],
+    pub ciphertext: Vec<u8>,
+}
+
+/// 64-way Merkle prefix summary + compact Bloom filter sent in Round Trip 1.
+pub struct ReconcileDigest {
+    pub bucket_hashes: Vec<[u8; 32]>,
+    pub bloom: BloomFilter,
+    pub local_count: u64,
+}
+
+/// Round Trip 1 reply: missing events not in the requester's Bloom filter + responder's bucket digests.
+pub struct ReconcileStep1Reply {
+    pub events: Vec<EncryptedRecord>,
+    pub remote_bucket_hashes: Vec<[u8; 32]>,
+}
+
+/// Round Trip 2 request: exact IDs known by the requester ONLY for buckets that still differ.
+pub struct BucketKnownIds {
+    pub bucket: u8,
+    pub known_ids: Vec<[u8; 32]>,
+}
+
+pub struct ReconcileStep2Request {
+    pub buckets: Vec<BucketKnownIds>,
+}
+
+pub struct ReconcileStep2Reply {
+    pub events: Vec<EncryptedRecord>,
+}
+
+/// Summary metrics for a completed reconciliation session.
+@derive(Copy, std.Eq)
+pub struct ReconcileStats {
+    pub round_trips: u8,
+    pub events_sent: u64,
+    pub duplicate_events_sent: u64,
+}
+
+priv fn bucket_of(id: [u8; 32]) -> u64 {
+    (id[0] & 63u8).to_u64()
+}
+
+priv fn xor_into(mut dst: [u8; 32], src: [u8; 32]) -> [u8; 32] {
+    for i in 0..32 {
+        dst[i] = dst[i] ^ src[i]
+    }
+    dst
+}
+
+priv fn hex_nibble_r(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn id_key(id: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..32 {
+        let b = id[i]
+        out.push_byte(hex_nibble_r((b >> 4) & 0x0Fu8))
+        out.push_byte(hex_nibble_r(b & 0x0Fu8))
+    }
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+/// In-memory indexed set of encrypted events supporting O(N) compact set reconciliation.
+pub struct ReconcileSet {
+    pub records: Vec<EncryptedRecord>,
+    priv index: Map<str, u64>,
+    priv bucket_hashes: Vec<[u8; 32]>,
+}
+
+pub fn ReconcileSet.new() -> ReconcileSet {
+    let bucket_hashes: Vec<[u8; 32]> = []
+    for _ in 0..RECONCILE_BUCKETS {
+        bucket_hashes.push([0u8; 32])
+    }
+    ReconcileSet {
+        records: [],
+        index: Map.new<str, u64>(),
+        bucket_hashes,
+    }
+}
+
+pub fn ReconcileSet.len(set: ReconcileSet) -> u64 {
+    set.records.len()
+}
+
+pub fn ReconcileSet.contains(set: ReconcileSet, id: [u8; 32]) -> bool {
+    (try set.index.get(id_key(id))) is .Ok(_)
+}
+
+/// Inserts an encrypted record (idempotent). Returns `true` if newly added, `false` if already stored.
+pub fn ReconcileSet.insert(mut set: ReconcileSet, move rec: EncryptedRecord) -> bool {
+    let k = id_key(rec.id)
+    if (try set.index.get(k)) is .Ok(_) {
+        return false
+    }
+    let b = bucket_of(rec.id)
+    let cur = set.bucket_hashes[b]
+    set.bucket_hashes[b] = xor_into(mut cur, rec.id)
+    let idx = set.records.len()
+    set.records.push(move rec)
+    set.index.insert(k, idx)
+    true
+}
+
+/// Builds the compact Round Trip 1 digest (64 prefix bucket digests + Bloom filter).
+pub fn ReconcileSet.build_digest(set: ReconcileSet) -> ReconcileDigest {
+    let bloom = BloomFilter.for_count(set.records.len())
+    for i in 0..set.records.len() {
+        bloom.insert(set.records[i].id)
+    }
+    ReconcileDigest {
+        bucket_hashes: set.bucket_hashes.clone(),
+        bloom,
+        local_count: set.records.len(),
+    }
+}
+
+/// Responder handles Round Trip 1: skips matching prefix buckets and returns all events
+/// in differing buckets that are NOT in the requester's Bloom filter.
+pub fn ReconcileSet.respond_step1(remote: ReconcileSet, req: ReconcileDigest) -> ReconcileStep1Reply {
+    let diff_bucket: Vec<bool> = []
+    for b in 0..RECONCILE_BUCKETS {
+        let same = b < req.bucket_hashes.len() && std.bytes.eq(remote.bucket_hashes[b], req.bucket_hashes[b])
+        diff_bucket.push(!same)
+    }
+    let events: Vec<EncryptedRecord> = []
+    for i in 0..remote.records.len() {
+        let rec = remote.records[i]
+        let b = bucket_of(rec.id)
+        if diff_bucket[b] && !req.bloom.might_contain(rec.id) {
+            events.push(EncryptedRecord { id: rec.id, ciphertext: rec.ciphertext.clone() })
+        }
+    }
+    ReconcileStep1Reply {
+        events,
+        remote_bucket_hashes: remote.bucket_hashes.clone(),
+    }
+}
+
+/// Requester applies Round Trip 1 events and produces a Round Trip 2 request ONLY for
+/// prefix buckets whose digests still differ (e.g. Bloom filter false positives).
+pub fn ReconcileSet.apply_step1_and_build_step2(
+    mut local: ReconcileSet,
+    reply: ReconcileStep1Reply,
+) -> Option<ReconcileStep2Request> {
+    for i in 0..reply.events.len() {
+        let ev = reply.events[i]
+        let _ = local.insert(EncryptedRecord { id: ev.id, ciphertext: ev.ciphertext.clone() })
+    }
+    let pending: Vec<BucketKnownIds> = []
+    for b in 0..RECONCILE_BUCKETS {
+        let same = b < reply.remote_bucket_hashes.len()
+            && std.bytes.eq(local.bucket_hashes[b], reply.remote_bucket_hashes[b])
+        if !same {
+            let known_ids: Vec<[u8; 32]> = []
+            for i in 0..local.records.len() {
+                if bucket_of(local.records[i].id) == b {
+                    known_ids.push(local.records[i].id)
+                }
+            }
+            pending.push(BucketKnownIds { bucket: b.to_u8(), known_ids })
+        }
+    }
+    if pending.is_empty() {
+        .None
+    } else {
+        .Some(ReconcileStep2Request { buckets: pending })
+    }
+}
+
+/// Responder handles Round Trip 2: returns exact missing events for the remaining differing buckets
+/// without re-sending any event ID present in `known_ids`.
+pub fn ReconcileSet.respond_step2(remote: ReconcileSet, req: ReconcileStep2Request) -> ReconcileStep2Reply {
+    let bucket_needed: Vec<bool> = []
+    for _ in 0..RECONCILE_BUCKETS { bucket_needed.push(false) }
+    let known = Map.new<str, bool>()
+    for i in 0..req.buckets.len() {
+        let entry = req.buckets[i]
+        let b = entry.bucket.to_u64()
+        if b < RECONCILE_BUCKETS {
+            bucket_needed[b] = true
+            for j in 0..entry.known_ids.len() {
+                known.insert(id_key(entry.known_ids[j]), true)
+            }
+        }
+    }
+    let events: Vec<EncryptedRecord> = []
+    for i in 0..remote.records.len() {
+        let rec = remote.records[i]
+        let b = bucket_of(rec.id)
+        if bucket_needed[b] && (try known.get(id_key(rec.id))) is .Err(_) {
+            events.push(EncryptedRecord { id: rec.id, ciphertext: rec.ciphertext.clone() })
+        }
+    }
+    ReconcileStep2Reply { events }
+}
+
+/// Runs a full pull reconciliation from `remote` into `local` in <= 2 round trips,
+/// returning exact round-trip and duplicate-send telemetry.
+pub fn reconcile_pull(mut local: ReconcileSet, remote: ReconcileSet) -> ReconcileStats {
+    let digest = local.build_digest()
+    let step1 = remote.respond_step1(digest)
+    let sent: u64 = step1.events.len()
+    let dupes: u64 = 0
+    for i in 0..step1.events.len() {
+        if local.contains(step1.events[i].id) {
+            dupes += 1
+        }
+    }
+    let maybe_step2 = local.apply_step1_and_build_step2(step1)
+    match maybe_step2 {
+        .None => ReconcileStats {
+            round_trips: 1,
+            events_sent: sent,
+            duplicate_events_sent: dupes,
+        }
+        .Some(req2) => {
+            let step2 = remote.respond_step2(req2)
+            sent += step2.events.len()
+            for i in 0..step2.events.len() {
+                let ev = step2.events[i]
+                if local.contains(ev.id) {
+                    dupes += 1
+                } else {
+                    let _ = local.insert(EncryptedRecord { id: ev.id, ciphertext: ev.ciphertext.clone() })
+                }
+            }
+            ReconcileStats {
+                round_trips: 2,
+                events_sent: sent,
+                duplicate_events_sent: dupes,
+            }
+        }
+    }
+}
+
+/// Encodes a `ReconcileDigest` to a compact binary wire frame.
+pub fn encode_reconcile_digest(d: ReconcileDigest) -> Vec<u8> fails { ReconcileError } {
+    if d.bucket_hashes.len() != RECONCILE_BUCKETS || d.bloom.bits.len() > MAX_BLOOM_BYTES {
+        fail .InvalidDigest
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("BCRD")
+    out.push_byte(1u8)
+    out.push_byte(d.bloom.num_hashes)
+    // local_count (u64 BE)
+    out.push_byte(((d.local_count >> 56) & 0xFFu64).to_u8())
+    out.push_byte(((d.local_count >> 48) & 0xFFu64).to_u8())
+    out.push_byte(((d.local_count >> 40) & 0xFFu64).to_u8())
+    out.push_byte(((d.local_count >> 32) & 0xFFu64).to_u8())
+    out.push_byte(((d.local_count >> 24) & 0xFFu64).to_u8())
+    out.push_byte(((d.local_count >> 16) & 0xFFu64).to_u8())
+    out.push_byte(((d.local_count >> 8) & 0xFFu64).to_u8())
+    out.push_byte((d.local_count & 0xFFu64).to_u8())
+    // bloom byte length (u32 BE)
+    let blen = d.bloom.bits.len().to_u32()
+    out.push_byte(((blen >> 24) & 0xFFu32).to_u8())
+    out.push_byte(((blen >> 16) & 0xFFu32).to_u8())
+    out.push_byte(((blen >> 8) & 0xFFu32).to_u8())
+    out.push_byte((blen & 0xFFu32).to_u8())
+    for b in 0..RECONCILE_BUCKETS {
+        out.push_bytes(d.bucket_hashes[b])
+    }
+    out.push_bytes(d.bloom.bits)
+    out.into_vec()
+}
+
+/// Decodes a `ReconcileDigest` wire frame (allocation-bounded, safe for fuzzing).
+pub fn decode_reconcile_digest(raw: [u8]) -> ReconcileDigest fails { ReconcileError } {
+    let header_len: u64 = 18 + RECONCILE_BUCKETS * 32
+    if raw.len < header_len { fail .InvalidDigest }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'R' || raw[3] != 'D' || raw[4] != 1u8 {
+        fail .InvalidDigest
+    }
+    let num_hashes = raw[5]
+    if num_hashes == 0 || num_hashes > 8 { fail .InvalidDigest }
+    let local_count = (raw[6].to_u64() << 56)
+        | (raw[7].to_u64() << 48)
+        | (raw[8].to_u64() << 40)
+        | (raw[9].to_u64() << 32)
+        | (raw[10].to_u64() << 24)
+        | (raw[11].to_u64() << 16)
+        | (raw[12].to_u64() << 8)
+        | raw[13].to_u64()
+    let blen = ((raw[14].to_u32() << 24)
+        | (raw[15].to_u32() << 16)
+        | (raw[16].to_u32() << 8)
+        | raw[17].to_u32()).to_u64()
+    if blen == 0 || blen > MAX_BLOOM_BYTES || header_len + blen != raw.len {
+        fail .InvalidDigest
+    }
+    let bucket_hashes: Vec<[u8; 32]> = []
+    let pos: u64 = 18
+    for _ in 0..RECONCILE_BUCKETS {
+        let h = [0u8; 32]
+        for j in 0..32 { h[j] = raw[pos + j] }
+        bucket_hashes.push(h)
+        pos += 32
+    }
+    let bbuf = std.bytes.Bytes.new()
+    bbuf.push_bytes(raw[pos..(pos + blen)])
+    let bits = bbuf.into_vec()
+    ReconcileDigest {
+        bucket_hashes,
+        bloom: BloomFilter { bits, num_bits: blen * 8, num_hashes },
+        local_count,
+    }
+}
