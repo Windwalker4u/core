@@ -108,7 +108,7 @@ blood build --release
 ## Repository Map
 
 - [WHITEPAPER.md](WHITEPAPER.md) — Protocol specification, threat model, P2P module, and I2P blind relay design
-- [ROADMAP.md](ROADMAP.md) — Milestone overview (`001`–`006`, tasks `T001`–`T022`)
+- [ROADMAP.md](ROADMAP.md) — Milestone overview (`001`–`006`, tasks `T001`–`T023`)
 - [`specs/`](specs/) — Colnera `sync_plan` specifications, implementation plans, and task definitions
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Human and AI-agent contribution workflow for Colnera
 - [AGENTS.md](AGENTS.md) — Repository instructions read by Colnera contributor agents

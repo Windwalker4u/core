@@ -5,8 +5,20 @@
 - **Allowed paths:** `pkg/wire/**`
 - **Done when:** Stream and 64-bit-nonce datagram encoders/decoders reject malformed/oversized frames cleanly, pass `std.Tape` fuzz tests with zero panics, and pass `@budget(max_heap_allocs: 0)` parse tests.
 
+## T023 · Implement ML-KEM-768 and the handshake key operations in `Crypto.PureBlood`
+- **Builds on:** `T002`
+- **Allowed paths:** `pkg/crypto/**`
+- **Done when:**
+  - `mlkem768_keygen`, `mlkem768_encap` and `mlkem768_decap` replace the `Unavailable` stubs and pass the official NIST ACVP ML-KEM-768 vectors for key generation, encapsulation and decapsulation, including implicit rejection of modified ciphertexts.
+  - Public keys that fail the FIPS 203 modulus check and secret keys that fail its length or hash check return `InvalidKey`.
+  - The SHA-3 and SHAKE functions ML-KEM needs pass NIST vectors.
+  - `service Crypto` derives X25519 and Ed25519 public keys from a `SecretKey`, checked against RFC 7748 and RFC 8032.
+  - `service Crypto` offers HKDF-BLAKE2s with two and three 32-byte outputs, and accepts one or more `SecretKey` values as input key material without exposing their bytes outside `pkg/crypto`.
+  - Code that handles secrets has no secret-dependent branches, table indexes or divisions, and seeds, intermediate secrets and shared keys are wiped after use.
+  - `std.Tape` tests cover round trips, altered ciphertexts and arbitrary public keys with zero panics.
+
 ## T005 · Implement sans-I/O Hybrid `PQNoise_XX` state machine
-- **Builds on:** `T002`, `T004`
+- **Builds on:** `T002`, `T004`, `T023`
 - **Allowed paths:** `pkg/core/pqnoise*`
 - **Done when:** Passes official Noise_XX and FIPS 203 ML-KEM-768 test vectors, verifies `(node_id || handshake_hash)` identity binding, hides static keys on wire, and derives separate Tx/Rx AEAD keys.
 
