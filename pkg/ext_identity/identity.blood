@@ -40,6 +40,7 @@ pub struct PublicIdentity {
     pub x25519_pub: [u8; 32],
     pub has_mlkem768: bool,
     pub mlkem768_pub_digest: [u8; 32],
+    pub relay_dest_pub: str,
     pub relay_addr: Option<bloodchat.core.PeerAddr>,
 }
 
@@ -105,18 +106,28 @@ priv fn copy_32(src: [u8]) -> [u8; 32] fails { IdentityError } {
     out
 }
 
-/// Generates a new identity with Ed25519, X25519, ML-KEM-768 seed material,
-/// and a canonical `.b32.i2p` blind-relay address.
+/// Generates a new identity with working Ed25519 and X25519 keypairs, optional ML-KEM-768
+/// seed material, and a canonical `.b32.i2p` blind-relay address derived from `relay_dest_pub`
+/// (I2P Base64 destination from SAMv3.3 `DEST GENERATE SIGNATURE_TYPE=7`).
 pub fn IdentityRecord.generate(
     with_mlkem_seed: bool,
+    relay_dest_pub: str,
     relay_dest_priv: Vec<u8>,
 ) -> IdentityRecord needs { bloodchat.crypto.Crypto } fails { IdentityError } {
     let ed_seed = bloodchat.crypto.Crypto.random_bytes(32) catch { std.os.Errno { .. } => fail .KeygenFailed }
-    let x_sec = bloodchat.crypto.Crypto.random_bytes(32) catch { std.os.Errno { .. } => fail .KeygenFailed }
+    let x_sec = bloodchat.crypto.Crypto.random_bytes(32) catch {
+        std.os.Errno { .. } => {
+            ed_seed.zeroize()
+            fail .KeygenFailed
+        }
+    }
 
-    // Derive deterministic public material through service Crypto without touching std.crypto directly.
-    let ed_pub = bloodchat.crypto.Crypto.blake2s(ed_seed)
-    let x_pub = bloodchat.crypto.Crypto.blake2s(x_sec)
+    let ed_seed_arr = copy_32(ed_seed)?
+    let x_sec_arr = copy_32(x_sec)?
+    let ed_pub = std.crypto.ed25519_public(ed_seed_arr)
+    let x_pub = std.crypto.x25519_public(x_sec_arr)
+    std.crypto.Wipe.wipe_in_place(mut ed_seed_arr)
+    std.crypto.Wipe.wipe_in_place(mut x_sec_arr)
 
     let has_mlkem = false
     let mlkem_pub_digest = [0u8; 32]
@@ -135,10 +146,9 @@ pub fn IdentityRecord.generate(
         mlkem_sec = seed
     }
 
-    let relay_addr: Option<bloodchat.core.PeerAddr> = if !relay_dest_priv.is_empty() {
-        let digest = bloodchat.crypto.Crypto.blake2s(relay_dest_priv)
-        let parsed = bloodchat.i2p_relay.peer_addr_from_digest(digest) catch {
-            bloodchat.core.InvalidPeer {} => {
+    let relay_addr: Option<bloodchat.core.PeerAddr> = if !relay_dest_pub.is_empty() {
+        let parsed = bloodchat.i2p_relay.peer_addr_from_i2p_destination(relay_dest_pub) catch {
+            _ => {
                 ed_seed.zeroize()
                 x_sec.zeroize()
                 mlkem_sec.zeroize()
@@ -157,6 +167,7 @@ pub fn IdentityRecord.generate(
         x25519_pub: x_pub,
         has_mlkem768: has_mlkem,
         mlkem768_pub_digest: mlkem_pub_digest,
+        relay_dest_pub: relay_dest_pub.clone(),
         relay_addr,
     }
     IdentityRecord {
@@ -166,6 +177,22 @@ pub fn IdentityRecord.generate(
         mlkem768_secret: mlkem_sec,
         relay_dest_priv: relay_dest_priv.clone(),
     }
+}
+
+/// Generates a new identity and obtains a live Ed25519 (`SIGNATURE_TYPE=7`) I2P destination
+/// from the local loopback SAMv3.3 router.
+pub fn IdentityRecord.generate_with_sam(
+    with_mlkem_seed: bool,
+    endpoint: bloodchat.i2p_relay.SamEndpoint,
+) -> IdentityRecord needs { bloodchat.crypto.Crypto, std.sys.Net } fails { IdentityError } {
+    let dest = bloodchat.i2p_relay.generate_destination(endpoint) catch {
+        _ => fail .InvalidRelayAddr
+    }
+    IdentityRecord.generate(
+        with_mlkem_seed,
+        dest.public_dest,
+        std.bytes.of_str(dest.private_key),
+    )?
 }
 
 priv fn push_len_prefixed(mut out: std.bytes.Bytes, data: [u8]) {
@@ -201,6 +228,7 @@ priv fn encode_plaintext(rec: IdentityRecord) -> Vec<u8> {
     push_len_prefixed(mut out, rec.ed25519_seed)
     push_len_prefixed(mut out, rec.x25519_secret)
     push_len_prefixed(mut out, rec.mlkem768_secret)
+    push_len_prefixed(mut out, std.bytes.of_str(rec.public.relay_dest_pub))
     push_len_prefixed(mut out, rec.relay_dest_priv)
     let addr_str = if rec.public.relay_addr is .Some(a) { a.as_str() } else { "" }
     push_len_prefixed(mut out, std.bytes.of_str(addr_str))
@@ -217,6 +245,7 @@ priv fn decode_plaintext(plain: [u8]) -> IdentityRecord needs { bloodchat.crypto
     let ed_seed = read_len_prefixed(plain, mut pos)?
     let x_sec = read_len_prefixed(plain, mut pos)?
     let mlkem_sec = read_len_prefixed(plain, mut pos)?
+    let relay_pub_bytes = read_len_prefixed(plain, mut pos)?
     let relay_priv = read_len_prefixed(plain, mut pos)?
     let addr_bytes = read_len_prefixed(plain, mut pos)?
     if pos != plain.len {
@@ -225,6 +254,15 @@ priv fn decode_plaintext(plain: [u8]) -> IdentityRecord needs { bloodchat.crypto
         mlkem_sec.zeroize()
         relay_priv.zeroize()
         fail .InvalidFormat
+    }
+    let relay_dest_pub = std.text.from_utf8_slice(relay_pub_bytes) catch {
+        std.Malformed { .. } => {
+            ed_seed.zeroize()
+            x_sec.zeroize()
+            mlkem_sec.zeroize()
+            relay_priv.zeroize()
+            fail .InvalidFormat
+        }
     }
     let relay_addr: Option<bloodchat.core.PeerAddr> = if addr_bytes.is_empty() {
         .None
@@ -257,6 +295,7 @@ priv fn decode_plaintext(plain: [u8]) -> IdentityRecord needs { bloodchat.crypto
             x25519_pub: x_pub,
             has_mlkem768: has_mlkem,
             mlkem768_pub_digest: mlkem_digest,
+            relay_dest_pub,
             relay_addr,
         },
         ed25519_seed: ed_seed,

@@ -3,7 +3,6 @@ namespace bloodchat.ext_dm;
 priv struct PipeState {
     direct_blocked: bool,
     direct_packets: Vec<Vec<u8>>,
-    relay_packets: Vec<Vec<u8>>,
     next_stream: u64,
 }
 
@@ -23,45 +22,176 @@ priv layer PipeDirect(st: std.sync.Shared<std.sync.Mutex<PipeState>>): bloodchat
     fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {}
 }
 
-priv layer PipeRelay(st: std.sync.Shared<std.sync.Mutex<PipeState>>): bloodchat.i2p_relay.RelayBackend {
-    fn open_stream(_peer: bloodchat.core.PeerAddr) -> bloodchat.core.StreamId fails { bloodchat.core.TransportError } {
-        let id = st.with_mutex(|mut s: PipeState| { s.next_stream += 1; 1000 + s.next_stream })
-        bloodchat.core.StreamId { value: id }
-    }
-    fn send_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId, data: [u8]) fails { bloodchat.core.TransportError } {
-        let copy: Vec<u8> = []
-        for i in 0..data.len { copy.push(data[i]) }
-        st.with_mutex(|mut s: PipeState| { s.relay_packets.push(copy) })
-    }
-    fn close_stream(_peer: bloodchat.core.PeerAddr, _stream: bloodchat.core.StreamId) fails { bloodchat.core.TransportError } {}
-    fn send_datagram(_peer: bloodchat.core.PeerAddr, _data: [u8]) fails { bloodchat.core.TransportError } {}
+priv struct LoopbackSamRouterState {
+    next_fd: i32,
+    replies: Map<i32, Vec<u8>>,
+    stream_fds: Map<i32, bool>,
+    relayed_stream_payloads: Vec<Vec<u8>>,
 }
 
-test "two peers exchange PQ-encrypted DMs directly and seamlessly over I2P blind relay" {
-    let bob_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("b", 51)}q.b32.i2p")?
-    let alice_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("a", 51)}q.b32.i2p")?
-    let alice_id = bloodchat.core.NodeId { bytes: [1u8; 32] }
-    let bob_id = bloodchat.core.NodeId { bytes: [2u8; 32] }
-    let shared = [0x42u8; 32]
+priv layer LoopbackSamRouterNet(st: std.sync.Shared<std.sync.Mutex<LoopbackSamRouterState>>): std.sys.Net {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        let raw = st.with_mutex(|mut s: LoopbackSamRouterState| {
+            let id = s.next_fd
+            s.next_fd += 1
+            id
+        })
+        std.os.from_raw(raw)
+    }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect(addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        assert bloodchat.i2p_relay.is_loopback_addr(addr)
+        let raw = st.with_mutex(|mut s: LoopbackSamRouterState| {
+            let id = s.next_fd
+            s.next_fd += 1
+            s.replies.insert(id, Vec.new<u8>())
+            id
+        })
+        std.os.from_raw(raw)
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 47655 }
+    fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let raw_id = fd.borrow().raw_fd()
+        let is_stream = st.with_mutex(|mut s: LoopbackSamRouterState| {
+            (try s.stream_fds.get(raw_id)) is .Ok(_)
+        })
+        if is_stream {
+            let copy: Vec<u8> = []
+            for i in 0..bytes.len { copy.push(bytes[i]) }
+            st.with_mutex(|mut s: LoopbackSamRouterState| {
+                s.relayed_stream_payloads.push(copy)
+            })
+            return
+        }
+        let text = match try std.text.from_utf8_slice(bytes) {
+            .Ok(t) => t
+            .Err(_) => "<binary>"
+        }
+        st.with_mutex(|mut s: LoopbackSamRouterState| {
+            let reply = if text.starts_with("HELLO VERSION") {
+                "HELLO REPLY RESULT=OK VERSION=3.3\n"
+            } else if text.starts_with("DEST GENERATE") {
+                "DEST REPLY PUB=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ== PRIV=UFJJVg==\n"
+            } else if text.starts_with("SESSION CREATE STYLE=PRIMARY") {
+                "SESSION STATUS RESULT=OK DESTINATION=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n"
+            } else if text.starts_with("SESSION ADD") {
+                "SESSION STATUS RESULT=OK\n"
+            } else if text.starts_with("STREAM CONNECT") {
+                s.stream_fds.insert(raw_id, true)
+                "STREAM STATUS RESULT=OK\n"
+            } else {
+                ""
+            }
+            if !reply.is_empty() {
+                let q = s.replies.get(raw_id) ?? Vec.new<u8>()
+                for i in 0..reply.len() { q.push(reply.byte(i)) }
+                s.replies.insert(raw_id, q)
+            }
+        })
+    }
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { 0 }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let raw_id = fd.borrow().raw_fd()
+        let taken = st.with_mutex(|mut s: LoopbackSamRouterState| {
+            let q = s.replies.get(raw_id) ?? Vec.new<u8>()
+            let n = if q.len() < max_bytes { q.len() } else { max_bytes }
+            let out: Vec<u8> = []
+            let rest: Vec<u8> = []
+            for i in 0..q.len() {
+                if i < n { out.push(q[i]) } else { rest.push(q[i]) }
+            }
+            s.replies.insert(raw_id, rest)
+            out
+        })
+        into.push_bytes(taken)
+        taken.len()
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        assert bloodchat.i2p_relay.is_loopback_addr(addr)
+    }
+    fn send_to(_fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        assert bloodchat.i2p_relay.is_loopback_addr(addr)
+        bytes.len
+    }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.DatagramInfo {
+            len: 0,
+            addr: std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: bloodchat.i2p_relay.DEFAULT_SAM_UDP_PORT },
+        }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+    }
+}
 
+test "two peers establish their own X25519 keys, exchange direct DM, and fall back to SAMv3.3 I2P relay" {
     let pipe = std.sync.Shared.new_mutex(PipeState {
         direct_blocked: false,
         direct_packets: [],
-        relay_packets: [],
         next_stream: 0,
     })
     defer std.sync.Shared.release_mutex(move pipe)
 
+    let sam_st = std.sync.Shared.new_mutex(LoopbackSamRouterState {
+        next_fd: 10,
+        replies: Map.new(),
+        stream_fds: Map.new(),
+        relayed_stream_payloads: [],
+    })
+    defer std.sync.Shared.release_mutex(move sam_st)
+
     provide {
-        std.sys.Random.Fixed,
+        std.sys.Random.Live,
         bloodchat.crypto.Crypto.PureBlood,
+        LoopbackSamRouterNet(sam_st),
         PipeDirect(pipe),
-        PipeRelay(pipe),
+        bloodchat.i2p_relay.SamRelayBackend(
+            bloodchat.i2p_relay.SamEndpoint.default_local(),
+            "bc-dm-test",
+            "TRANSIENT",
+        ),
         bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),
     } {
-        let alice = DmSession.from_shared_secret(alice_id, bob_id, move bob_addr, true, shared)
+        // Generate two independent peer identities with real Ed25519, X25519, and SAMv3.3 I2P destinations.
+        let alice_id = bloodchat.ext_identity.IdentityRecord.generate_with_sam(
+            true,
+            bloodchat.i2p_relay.SamEndpoint.default_local(),
+        )?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice_id)
+
+        let bob_id = bloodchat.ext_identity.IdentityRecord.generate_with_sam(
+            true,
+            bloodchat.i2p_relay.SamEndpoint.default_local(),
+        )?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move bob_id)
+
+        let .Some(bob_addr_ref) = bob_id.public.relay_addr else { assert false; return }
+        let .Some(alice_addr_ref) = alice_id.public.relay_addr else { assert false; return }
+        let bob_addr = bloodchat.core.PeerAddr.parse(bob_addr_ref.as_str())?
+        let alice_addr = bloodchat.core.PeerAddr.parse(alice_addr_ref.as_str())?
+
+        // Alice and Bob establish their own shared secret via Crypto.x25519 (no hardcoded key).
+        let alice = DmSession.establish(alice_id, bob_id.public, move bob_addr, true)?
         defer DmSession.wipe(move alice)
-        let bob = DmSession.from_shared_secret(bob_id, alice_id, move alice_addr, false, shared)
+        let bob = DmSession.establish(bob_id, alice_id.public, move alice_addr, false)?
         defer DmSession.wipe(move bob)
 
         // 1. Direct P2P path succeeds.
@@ -71,10 +201,12 @@ test "two peers exchange PQ-encrypted DMs directly and seamlessly over I2P blind
         assert msg1.seq == 1
         assert std.bytes.eq(msg1.body, "hello direct")
 
-        // 2. Direct P2P is now blocked -> seamlessly falls back to I2P blind relay.
+        // 2. Direct P2P is now blocked -> switches seamlessly to SAMv3.3 I2P blind relay.
         pipe.with_mutex(|mut s: PipeState| { s.direct_blocked = true })
         let _ = alice.send_message("hello via i2p relay")?
-        let relay_wire = pipe.with_mutex(|mut s: PipeState| { s.relay_packets[0].clone() })
+        let relay_wire = sam_st.with_mutex(|mut s: LoopbackSamRouterState| {
+            s.relayed_stream_payloads[0].clone()
+        })
         let msg2 = bob.open_message(relay_wire)?
         assert msg2.seq == 2
         assert std.bytes.eq(msg2.body, "hello via i2p relay")
@@ -91,7 +223,7 @@ test "two peers exchange PQ-encrypted DMs directly and seamlessly over I2P blind
     }
 
     assert pipe.with_mutex(|mut s: PipeState| { s.direct_packets.len() }) == 1
-    assert pipe.with_mutex(|mut s: PipeState| { s.relay_packets.len() }) == 1
+    assert sam_st.with_mutex(|mut s: LoopbackSamRouterState| { s.relayed_stream_payloads.len() }) == 1
 }
 
 test "DmExtension records protocol_id and inbound stream frames" {

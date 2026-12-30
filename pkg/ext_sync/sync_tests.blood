@@ -47,60 +47,89 @@ test "ingest_event persists encrypted events and rejects replayed (author, seq)"
         bloodchat.core.MemStore,
         EncryptedStore(storage_key),
     } {
-        // seq == 0 is always rejected.
         assert (try ingest_event(SyncEvent { author: alice, seq: 0, payload: std.bytes.of_str("zero") })) is .Err(.ReplayDetected)
 
         ingest_event(SyncEvent { author: alice, seq: 1, payload: std.bytes.of_str("msg-1") })?
         ingest_event(SyncEvent { author: alice, seq: 2, payload: std.bytes.of_str("msg-2") })?
         ingest_event(SyncEvent { author: bob, seq: 1, payload: std.bytes.of_str("bob-1") })?
 
-        // Duplicate and older sequence numbers from the same author must be rejected.
         assert (try ingest_event(SyncEvent { author: alice, seq: 2, payload: std.bytes.of_str("dup") })) is .Err(.ReplayDetected)
         assert (try ingest_event(SyncEvent { author: alice, seq: 1, payload: std.bytes.of_str("old") })) is .Err(.ReplayDetected)
 
-        // Persisted events can be read back accurately.
         let loaded = load_event(alice, 2)?
         assert loaded.seq == 2
         assert std.bytes.eq(loaded.payload, "msg-2")
     }
 }
 
-test "outbound messages queue during warmup and flush once I2P relay is ready" {
+test "queued outbound messages survive SyncExtension restart and encrypted DB reopen, delivered once in order" {
     let storage_key = [0x55u8; 32]
+    let wrong_key = [0x99u8; 32]
     let peer = bloodchat.core.PeerAddr.parse("${std.text.repeat("c", 51)}q.b32.i2p")?
+    let local_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("d", 51)}q.b32.i2p")?
+    let db_path = "/tmp/bloodchat-ext-sync-recovery-test.bcdb"
+
     let delivered = std.sync.Shared.new_mutex(Vec.new<Vec<u8>>())
     defer std.sync.Shared.release_mutex(move delivered)
 
-    provide {
-        std.sys.Random.Fixed,
-        bloodchat.crypto.Crypto.PureBlood,
-        bloodchat.core.MemStore,
-        EncryptedStore(storage_key),
-        CaptureTransport(delivered),
-    } {
-        let sync = SyncExtension.new()
-        assert sync.protocol_id() == "bc/sync/1"
-        sync.update_warmup(.BuildingTunnels { progress_pct: 40 })
+    provide { std.sys.SystemFs, std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood } {
+        let _ = try std.sys.Fs.remove(db_path)
 
-        // Queued while warming up.
-        assert !sync.enqueue_or_send(peer, "queued-1")
-        assert !sync.enqueue_or_send(peer, "queued-2")
-        assert sync.pending_ids.len() == 2
-        assert sync.flush_outbox()? == 0
+        // Session 1: queue two messages while warming up, then shut down.
+        provide {
+            FileEncryptedStore(db_path, storage_key),
+            CaptureTransport(delivered),
+        } {
+            let sync1 = SyncExtension.open()?
+            assert sync1.protocol_id() == "bc/sync/1"
+            sync1.update_warmup(.BuildingTunnels { progress_pct: 40 })
 
-        // Relay becomes ready -> flush delivers both queued messages in order.
-        let local_addr = bloodchat.core.PeerAddr.parse("${std.text.repeat("d", 51)}q.b32.i2p")?
-        sync.update_warmup(.Ready { addr: local_addr })
-        let flushed = sync.flush_outbox()?
-        assert flushed == 2
-        assert sync.pending_ids.len() == 0
+            assert !sync1.enqueue_or_send(peer, "queued-first")?
+            assert !sync1.enqueue_or_send(peer, "queued-second")?
+            assert sync1.pending_ids.len() == 2
+            assert sync1.flush_outbox()? == 0
+        }
 
-        // Subsequent message sends immediately.
-        assert sync.enqueue_or_send(peer, "live-3")
+        // Verify the persisted database on disk is encrypted (BCDB header, no plaintext leak).
+        let disk_bytes = std.sys.Fs.read_regular_bounded(db_path, MAX_DB_FILE_BYTES)?
+        let disk = disk_bytes.view_of()
+        assert disk.len >= 33
+        assert disk[0] == 'B' && disk[1] == 'C' && disk[2] == 'D' && disk[3] == 'B'
+
+        // Reopening with the wrong key must fail closed.
+        let wrong_open = try load_file_db(db_path, wrong_key)
+        assert wrong_open is .Err(.CryptoFailed)
+
+        // Session 2 (restart): fresh SyncExtension on the reopened encrypted DB recovers and delivers once in order.
+        provide {
+            FileEncryptedStore(db_path, storage_key),
+            CaptureTransport(delivered),
+        } {
+            let sync2 = SyncExtension.new()
+            sync2.update_warmup(.Ready { addr: local_addr })
+            let flushed = sync2.flush_outbox()?
+            assert flushed == 2
+            assert sync2.pending_ids.len() == 0
+
+            // Second flush must deliver 0 (exactly-once delivery).
+            assert sync2.flush_outbox()? == 0
+
+            // Subsequent live message sends immediately.
+            assert sync2.enqueue_or_send(peer, "live-third")?
+        }
+
+        let _ = try std.sys.Fs.remove(db_path)
     }
 
-    let count = delivered.with_mutex(|mut v: Vec<Vec<u8>>| { v.len() })
-    assert count == 3
+    let msgs = delivered.with_mutex(|mut v: Vec<Vec<u8>>| {
+        let out: Vec<Vec<u8>> = []
+        for m in v { out.push(m.clone()) }
+        out
+    })
+    assert msgs.len() == 3
+    assert std.bytes.eq(msgs[0], "queued-first")
+    assert std.bytes.eq(msgs[1], "queued-second")
+    assert std.bytes.eq(msgs[2], "live-third")
 }
 
 test "sync event decoder fuzzing with std.Tape never panics" (_seed: u64, mut t: std.Tape) {

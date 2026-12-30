@@ -386,3 +386,32 @@ pub fn peer_addr_from_digest(digest: [u8; 32]) -> bloodchat.core.PeerAddr fails 
     let text = out.to_str() catch { std.Malformed { .. } => fail bloodchat.core.InvalidPeer {} }
     bloodchat.core.PeerAddr.parse(text)?
 }
+
+/// Decodes an I2P Base64 string (alphabet `A-Za-z0-9-~` with `=` padding) to raw bytes.
+pub fn i2p_base64_decode(s: str) -> Vec<u8> fails { SamError } {
+    if s.is_empty() { fail .InvalidParam }
+    let std_b64 = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '-' {
+            std_b64.push_byte('+')
+        } else if b == '~' {
+            std_b64.push_byte('/')
+        } else {
+            std_b64.push_byte(b)
+        }
+    }
+    std.enc.base64_decode_vec(std_b64.view_of(), .Standard) catch {
+        std.Malformed { .. } => fail .InvalidParam
+    }
+}
+
+/// Derives the canonical `.b32.i2p` `PeerAddr` from a SAMv3.3 I2P Base64 public destination
+/// (`lowercase(base32_nopad(SHA-256(i2p_base64_decode(dest)))) + ".b32.i2p"`).
+pub fn peer_addr_from_i2p_destination(dest_b64: str) -> bloodchat.core.PeerAddr fails { SamError } {
+    let raw = i2p_base64_decode(dest_b64)?
+    let digest = std.crypto.sha256(raw)
+    peer_addr_from_digest(digest) catch {
+        bloodchat.core.InvalidPeer {} => fail .InvalidParam
+    }
+}

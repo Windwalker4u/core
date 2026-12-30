@@ -3,6 +3,6 @@ Package {
     caps: []
     test_caps: [.Net]
     deps: [
-        Dep { name: "bloodchat.core" }
+        Dep { name: "bloodchat.core", allow_ffi: true }
     ]
 }

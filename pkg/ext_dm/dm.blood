@@ -44,6 +44,31 @@ pub linear struct DmSession {
     pub has_rx: bool,
 }
 
+/// Establishes a 1:1 DM session directly from two peer identities using X25519 key agreement
+/// via `service Crypto` (no hardcoded shared secret).
+pub fn DmSession.establish(
+    local_id: bloodchat.ext_identity.IdentityRecord,
+    peer_pub: bloodchat.ext_identity.PublicIdentity,
+    move peer_addr: bloodchat.core.PeerAddr,
+    is_initiator: bool,
+) -> DmSession needs { bloodchat.crypto.Crypto } fails { DmError } {
+    let local_x = local_id.x25519_key() catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move local_x)
+    let shared = bloodchat.crypto.Crypto.x25519(local_x, peer_pub.x25519_pub) catch {
+        _ => fail .CryptoFailed
+    }
+    DmSession {
+        local_node: local_id.public.node_id,
+        peer_node: peer_pub.node_id,
+        peer_addr,
+        is_initiator,
+        session_key: shared,
+        next_tx_seq: 1,
+        highest_rx_seq: 0,
+        has_rx: false,
+    }
+}
+
 /// Derives a 1:1 DM session key from a hybrid PQ/X25519 shared secret via `Crypto.hkdf`.
 pub fn DmSession.from_shared_secret(
     local_node: bloodchat.core.NodeId,

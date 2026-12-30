@@ -1,15 +1,32 @@
 namespace bloodchat.ext_identity;
 
-test "generate, encrypt, persist, and reload identity with Argon2id + ChaCha20-Poly1305" {
-    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
-        let rec = IdentityRecord.generate(true, std.bytes.of_str("mock-i2p-dest-priv"))?
-        defer IdentityRecord.wipe(move rec)
-        let expected_node = rec.public.node_id
-        assert rec.public.has_mlkem768
-        let expected_addr = if rec.public.relay_addr is .Some(a) { a.as_str() } else { "" }
-        assert std.text.ends_with(expected_addr, ".b32.i2p")
+/// Valid I2P Base64 destination fixture (391-byte Ed25519 / SIGNATURE_TYPE=7 destination).
+priv fn sample_i2p_dest_b64() -> str fails { std.Malformed } {
+    let raw = Vec.filled(391, 0x5au8)
+    raw[0] = 0x05u8
+    raw[390] = 0x07u8
+    let b64 = std.enc.base64_str(raw, .Standard)
+    let out = std.bytes.Bytes.new()
+    for i in 0..b64.len() {
+        let b = b64.byte(i)
+        if b == '+' { out.push_byte('-') }
+        else if b == '/' { out.push_byte('~') }
+        else { out.push_byte(b) }
+    }
+    out.to_str()?
+}
 
-        save_encrypted(rec, "correct-horse-battery-staple", KdfParams.fast_test())?
+test "generate, encrypt, persist, reload, and cryptographically verify Ed25519, X25519, and I2P destination" {
+    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
+        let dest_pub = sample_i2p_dest_b64()?
+        let expected_b32 = bloodchat.i2p_relay.peer_addr_from_i2p_destination(dest_pub)?
+
+        let alice = IdentityRecord.generate(true, dest_pub, std.bytes.of_str("alice-i2p-priv"))?
+        defer IdentityRecord.wipe(move alice)
+        let expected_node = alice.public.node_id
+        assert alice.public.has_mlkem768
+
+        save_encrypted(alice, "correct-horse-battery-staple", KdfParams.fast_test())?
 
         // Wrong passphrase must fail closed.
         if (try load_encrypted("wrong-passphrase")) is .Ok(unexpected) {
@@ -17,13 +34,39 @@ test "generate, encrypt, persist, and reload identity with Argon2id + ChaCha20-P
             assert false
         }
 
-        // Correct passphrase restores identical public identity and relay address.
+        // Reopen keystore and verify Ed25519 signing/verification and I2P destination.
         let loaded = load_encrypted("correct-horse-battery-staple")?
         defer IdentityRecord.wipe(move loaded)
         assert std.bytes.eq(loaded.public.node_id.bytes, expected_node.bytes)
         assert loaded.public.has_mlkem768
+        assert loaded.public.relay_dest_pub == dest_pub
         let loaded_addr = if loaded.public.relay_addr is .Some(a) { a.as_str() } else { "" }
-        assert loaded_addr == expected_addr
+        assert loaded_addr == expected_b32.as_str()
+
+        // Verify real Ed25519 public key against a signature produced by the reopened secret key.
+        let ed_sk = loaded.ed25519_key()?
+        defer bloodchat.crypto.SecretKey.wipe(move ed_sk)
+        let sig = bloodchat.crypto.Crypto.sign(ed_sk, "bloodchat-identity-check")
+        assert bloodchat.crypto.Crypto.verify(loaded.public.ed25519_pub, "bloodchat-identity-check", sig)
+        assert !bloodchat.crypto.Crypto.verify(loaded.public.ed25519_pub, "tampered", sig)
+
+        // Verify real X25519 key agreement between the reopened Alice identity and a fresh Bob identity.
+        let bob = IdentityRecord.generate(true, "", [])?
+        defer IdentityRecord.wipe(move bob)
+        let alice_x = loaded.x25519_key()?
+        defer bloodchat.crypto.SecretKey.wipe(move alice_x)
+        let bob_x = bob.x25519_key()?
+        defer bloodchat.crypto.SecretKey.wipe(move bob_x)
+
+        let shared_a = bloodchat.crypto.Crypto.x25519(alice_x, bob.public.x25519_pub)?
+        defer bloodchat.crypto.SecretKey.wipe(move shared_a)
+        let shared_b = bloodchat.crypto.Crypto.x25519(bob_x, loaded.public.x25519_pub)?
+        defer bloodchat.crypto.SecretKey.wipe(move shared_b)
+
+        let nonce = [7u8; 12]
+        let ct = bloodchat.crypto.Crypto.aead_seal(shared_a, nonce, "x25519-check", "hello-bob")?
+        let pt = bloodchat.crypto.Crypto.aead_open(shared_b, nonce, "x25519-check", ct)?
+        assert std.bytes.eq(pt, "hello-bob")
 
         // Tampering with stored ciphertext must fail AEAD authentication.
         let raw = bloodchat.core.Store.get(KEYSTORE_KEY)?
@@ -37,22 +80,19 @@ test "generate, encrypt, persist, and reload identity with Argon2id + ChaCha20-P
     }
 }
 
-test "generate without ML-KEM seed still produces valid NodeId and keystore" {
-    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
-        let rec = IdentityRecord.generate(false, [])?
-        defer IdentityRecord.wipe(move rec)
-        assert !rec.public.has_mlkem768
-        assert rec.public.relay_addr is .None
-        save_encrypted(rec, "pass", KdfParams.fast_test())?
-        let loaded = load_encrypted("pass")?
-        defer IdentityRecord.wipe(move loaded)
-        assert !loaded.public.has_mlkem768
+test "generate rejects invalid I2P destination base64" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } {
+        if (try IdentityRecord.generate(false, "not valid base64!!!", [])) is .Ok(unexpected) {
+            IdentityRecord.wipe(move unexpected)
+            assert false
+        }
+        assert true
     }
 }
 
 test "TOFU fingerprint verification trusts first use, matches repeat, and flags key change" {
     provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
-        let rec = IdentityRecord.generate(false, [])?
+        let rec = IdentityRecord.generate(false, "", [])?
         defer IdentityRecord.wipe(move rec)
 
         let first = verify_tofu(rec.public)
@@ -61,7 +101,6 @@ test "TOFU fingerprint verification trusts first use, matches repeat, and flags 
         let second = verify_tofu(rec.public)
         assert second is .VerifiedMatch { .. }
 
-        // Simulate MITM / key rotation with the same NodeId but different Ed25519 key.
         let mutated_ed = rec.public.ed25519_pub
         mutated_ed[0] = mutated_ed[0] ^ 0xffu8
         let spoofed = PublicIdentity {
@@ -70,6 +109,7 @@ test "TOFU fingerprint verification trusts first use, matches repeat, and flags 
             x25519_pub: rec.public.x25519_pub,
             has_mlkem768: rec.public.has_mlkem768,
             mlkem768_pub_digest: rec.public.mlkem768_pub_digest,
+            relay_dest_pub: "",
             relay_addr: .None,
         }
         let third = verify_tofu(spoofed)

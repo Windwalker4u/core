@@ -3,6 +3,9 @@ namespace bloodchat.ext_sync;
 pub const PROTOCOL_ID: str = "bc/sync/1";
 pub const SYNC_EVENT_VERSION: u8 = 1;
 pub const STORE_AAD_PREFIX: str = "bloodchat-sync-store-v1:";
+pub const FILE_DB_AAD: str = "bloodchat-sync-db-v1";
+pub const OUTBOX_INDEX_KEY: str = "sync/outbox/index";
+pub const MAX_DB_FILE_BYTES: u64 = 16777216;
 
 @derive(Copy, std.Eq)
 pub enum SyncError {
@@ -15,7 +18,7 @@ pub enum SyncError {
 
 /// Encrypted wrapping `service Store` layer: encrypts every stored value at rest with
 /// ChaCha20-Poly1305 and key-bound AAD before delegating to the underlying storage backend
-/// (e.g. `pkg/bsqlite` or `MemStore`).
+/// (e.g. `FileEncryptedStore`, `pkg/bsqlite`, or `MemStore`).
 pub layer EncryptedStore(storage_key: [u8; 32]): bloodchat.core.Store needs { bloodchat.core.Store, bloodchat.crypto.Crypto } {
     fn put(key: str, value: Vec<u8>) {
         let raw = storage_key
@@ -60,6 +63,178 @@ pub layer EncryptedStore(storage_key: [u8; 32]): bloodchat.core.Store needs { bl
 
     fn delete(key: str) -> bool {
         bloodchat.core.Store.delete(key)
+    }
+}
+
+priv struct DbEntry {
+    key: str,
+    value: Vec<u8>,
+}
+
+priv fn encode_db_entries(entries: Vec<DbEntry>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(entries.len().to_u32())
+    for e in entries {
+        let kb = std.bytes.of_str(e.key)
+        out.push_u32_be(kb.len().to_u32())
+        out.push_bytes(kb)
+        out.push_u32_be(e.value.len().to_u32())
+        out.push_bytes(e.value)
+    }
+    out.into_vec()
+}
+
+priv fn decode_db_entries(raw: [u8]) -> Vec<DbEntry> fails { SyncError } {
+    let count = read_u32_be(raw, 0)?.to_u64()
+    let pos: u64 = 4
+    let entries: Vec<DbEntry> = []
+    for _ in 0..count {
+        let klen = read_u32_be(raw, pos)?.to_u64()
+        pos += 4
+        if pos + klen > raw.len { fail .StoreCorrupt }
+        let key = std.text.from_utf8_slice(raw[pos..(pos + klen)]) catch {
+            std.Malformed { .. } => fail .StoreCorrupt
+        }
+        pos += klen
+        let vlen = read_u32_be(raw, pos)?.to_u64()
+        pos += 4
+        if pos + vlen > raw.len { fail .StoreCorrupt }
+        let val: Vec<u8> = []
+        for i in 0..vlen { val.push(raw[pos + i]) }
+        pos += vlen
+        entries.push(DbEntry { key, value: val })
+    }
+    if pos != raw.len { fail .StoreCorrupt }
+    entries
+}
+
+priv fn load_file_db(path: str, storage_key: [u8; 32]) -> Vec<DbEntry> needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    let raw_bytes = match try std.sys.Fs.read_regular_bounded(path, MAX_DB_FILE_BYTES) {
+        .Ok(b) => b
+        .Err(e) => {
+            if e.kind == .NotFound { return [] }
+            fail .StoreCorrupt
+        }
+    }
+    let blob = raw_bytes.view_of()
+    // 4 magic + 1 ver + 12 nonce + >=16 tag = 33 bytes
+    if blob.len < 33 { fail .StoreCorrupt }
+    if blob[0] != 'B' || blob[1] != 'C' || blob[2] != 'D' || blob[3] != 'B' || blob[4] != 1u8 {
+        fail .StoreCorrupt
+    }
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = blob[5 + i] }
+    let ct = blob[17..blob.len]
+
+    let raw = storage_key
+    let sk = bloodchat.crypto.SecretKey.take(mut raw)
+    defer bloodchat.crypto.SecretKey.wipe(move sk)
+
+    let plain = bloodchat.crypto.Crypto.aead_open(sk, nonce, FILE_DB_AAD, ct) catch {
+        _ => fail .CryptoFailed
+    }
+    decode_db_entries(plain)?
+}
+
+priv fn save_file_db(path: str, storage_key: [u8; 32], entries: Vec<DbEntry>) needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    let raw = storage_key
+    let sk = bloodchat.crypto.SecretKey.take(mut raw)
+    defer bloodchat.crypto.SecretKey.wipe(move sk)
+
+    let nonce_vec = bloodchat.crypto.Crypto.random_bytes(12) catch { _ => fail .CryptoFailed }
+    let nonce = [0u8; 12]
+    for i in 0..12 { nonce[i] = nonce_vec[i] }
+
+    let plain = encode_db_entries(entries)
+    let sealed = bloodchat.crypto.Crypto.aead_seal(sk, nonce, FILE_DB_AAD, plain) catch {
+        _ => fail .CryptoFailed
+    }
+    let blob = std.bytes.Bytes.new()
+    blob.push_str("BCDB")
+    blob.push_byte(1u8)
+    blob.push_bytes(nonce)
+    blob.push_bytes(sealed)
+    std.sys.Fs.write_atomic(path, blob.view_of()) catch { _ => fail .StoreCorrupt }
+}
+
+priv fn open_file_db_state(
+    path: str,
+    storage_key: [u8; 32],
+) -> std.sync.Shared<std.sync.Mutex<Vec<DbEntry>>> needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    let initial = load_file_db(path, storage_key)?
+    std.sync.Shared.new_mutex(move initial)
+}
+
+/// Persistent file-backed encrypted `service Store` layer.
+/// Encrypts the entire database on disk with ChaCha20-Poly1305 and survives closing and reopening.
+pub layer FileEncryptedStore(
+    path: str,
+    storage_key: [u8; 32],
+): bloodchat.core.Store needs { std.sys.Fs, bloodchat.crypto.Crypto } fails { SyncError } {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<DbEntry>>> = open_file_db_state(path, storage_key)?;
+
+    fn put(key: str, value: Vec<u8>) {
+        let snapshot = state.with_mutex(|mut list: Vec<DbEntry>| {
+            let next: Vec<DbEntry> = []
+            let replaced = false
+            for e in list {
+                if e.key == key {
+                    next.push(DbEntry { key: key.clone(), value: value.clone() })
+                    replaced = true
+                } else {
+                    next.push(DbEntry { key: e.key.clone(), value: e.value.clone() })
+                }
+            }
+            if !replaced {
+                next.push(DbEntry { key: key.clone(), value: value.clone() })
+            }
+            list = next
+            let out: Vec<DbEntry> = []
+            for e in list {
+                out.push(DbEntry { key: e.key.clone(), value: e.value.clone() })
+            }
+            out
+        })
+        if (try save_file_db(path, storage_key, snapshot)) is .Err(_) {
+            return
+        }
+    }
+
+    fn get(key: str) -> Vec<u8> fails { std.NotFound } {
+        let found: Option<Vec<u8>> = state.with_mutex(|mut list: Vec<DbEntry>| {
+            for e in list {
+                if e.key == key { return Option.Some(e.value.clone()) }
+            }
+            Option.None
+        })
+        let .Some(val) = found else { fail std.NotFound {} }
+        val
+    }
+
+    fn delete(key: str) -> bool {
+        let (removed, snapshot) = state.with_mutex(|mut list: Vec<DbEntry>| {
+            let next: Vec<DbEntry> = []
+            let found = false
+            for e in list {
+                if e.key == key {
+                    found = true
+                } else {
+                    next.push(DbEntry { key: e.key.clone(), value: e.value.clone() })
+                }
+            }
+            list = next
+            let out: Vec<DbEntry> = []
+            for e in list {
+                out.push(DbEntry { key: e.key.clone(), value: e.value.clone() })
+            }
+            (found, out)
+        })
+        if removed {
+            if (try save_file_db(path, storage_key, snapshot)) is .Err(_) {
+                return false
+            }
+        }
+        removed
     }
 }
 
@@ -163,6 +338,8 @@ pub struct OutboundEntry {
 }
 
 /// Persistent offline/warmup outbound queue and sync extension (`bc/sync/1`).
+/// Persists its outbox index in `service Store` so queued messages survive restarts
+/// and are delivered once, in FIFO order.
 pub struct SyncExtension {
     pub next_outbox_id: u64,
     pub pending_ids: Vec<u64>,
@@ -175,6 +352,50 @@ pub fn SyncExtension.new() -> SyncExtension {
         pending_ids: [],
         relay_ready: false,
     }
+}
+
+priv fn encode_outbox_index(next_id: u64, ids: Vec<u64>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(next_id)
+    out.push_u32_be(ids.len().to_u32())
+    for id in ids {
+        out.push_u64_be(id)
+    }
+    out.into_vec()
+}
+
+priv fn decode_outbox_index(raw: [u8]) -> (u64, Vec<u64>) fails { SyncError } {
+    if raw.len < 12 { fail .StoreCorrupt }
+    let next_id = read_u64_be(raw, 0)?
+    let count = read_u32_be(raw, 8)?.to_u64()
+    if 12 + count * 8 != raw.len { fail .StoreCorrupt }
+    let ids: Vec<u64> = []
+    for i in 0..count {
+        ids.push(read_u64_be(raw, 12 + i * 8)?)
+    }
+    (next_id, ids)
+}
+
+priv fn sync_load_index(mut ext: SyncExtension) needs { bloodchat.core.Store } fails { SyncError } {
+    match try bloodchat.core.Store.get(OUTBOX_INDEX_KEY) {
+        .Ok(raw) => {
+            let (next_id, ids) = decode_outbox_index(raw)?
+            ext.next_outbox_id = next_id
+            ext.pending_ids = ids
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn sync_save_index(ext: SyncExtension) needs { bloodchat.core.Store } {
+    bloodchat.core.Store.put(OUTBOX_INDEX_KEY, encode_outbox_index(ext.next_outbox_id, ext.pending_ids))
+}
+
+/// Opens a `SyncExtension` and recovers any persisted queued outbound messages from `service Store`.
+pub fn SyncExtension.open() -> SyncExtension needs { bloodchat.core.Store } fails { SyncError } {
+    let ext = SyncExtension.new()
+    sync_load_index(mut ext)?
+    ext
 }
 
 pub fn SyncExtension.update_warmup(mut ext: SyncExtension, state: bloodchat.ext_identity.RelayWarmupState) {
@@ -218,7 +439,8 @@ pub fn SyncExtension.enqueue_or_send(
     mut ext: SyncExtension,
     peer: bloodchat.core.PeerAddr,
     payload: [u8],
-) -> bool needs { bloodchat.core.Store, bloodchat.core.Transport } {
+) -> bool needs { bloodchat.core.Store, bloodchat.core.Transport } fails { SyncError } {
+    sync_load_index(mut ext)?
     if ext.relay_ready {
         let sent = try {
             let sid = bloodchat.core.Transport.open_stream(peer)?
@@ -234,14 +456,16 @@ pub fn SyncExtension.enqueue_or_send(
     ext.next_outbox_id += 1
     bloodchat.core.Store.put(outbox_key(id), encode_outbox(peer, payload))
     ext.pending_ids.push(id)
+    sync_save_index(ext)
     false
 }
 
 /// Flushes queued outbound messages once the relay/transport is ready.
-/// Returns the number of messages successfully delivered.
+/// Recovers persisted outbox state from `service Store` so restarts deliver queued messages once, in order.
 pub fn SyncExtension.flush_outbox(
     mut ext: SyncExtension,
 ) -> u64 needs { bloodchat.core.Store, bloodchat.core.Transport } fails { SyncError } {
+    sync_load_index(mut ext)?
     if !ext.relay_ready { return 0 }
     let remaining: Vec<u64> = []
     let delivered: u64 = 0
@@ -263,6 +487,7 @@ pub fn SyncExtension.flush_outbox(
         }
     }
     ext.pending_ids = remaining
+    sync_save_index(ext)
     delivered
 }
 
