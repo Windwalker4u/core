@@ -1,4 +1,6 @@
 Package {
     name: "bloodchat.core"
+    deps: [Dep { name: "bloodchat.crypto", allow_ffi: true }]
     caps: []
+    test_caps: [.Random]
 }

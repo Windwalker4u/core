@@ -1,0 +1,43 @@
+namespace bloodchat.crypto;
+
+pub extern service NativeKem {
+    fn generate(mut pk: [u8], mut sk: [u8], coins: [u8]) -> i32 = "bc_mlkem768_generate";
+    fn encap(mut ct: [u8], mut ss: [u8], pk: [u8], coins: [u8]) -> i32 = "bc_mlkem768_encap";
+    fn decap(mut ss: [u8], ct: [u8], sk: [u8]) -> i32 = "bc_mlkem768_decap";
+}
+
+priv fn generate_kem(coins: [u8]) -> KemKeyPair needs { NativeKem } fails { KemError } {
+    if coins.len != 64 { fail .Unavailable }
+    let pk = [0u8; 1184]
+    let sk = std.bytes.Bytes.zeroed(2400)
+    let rc = NativeKem.generate(mut pk, mut sk.slice_mut(0, 2400), coins)
+    if rc != 0 { sk.zeroize(); fail .Unavailable }
+    KemKeyPair { public_key: pk, secret: KemSecret { bytes: sk.into_vec() } }
+}
+
+priv fn encapsulate(pk: [u8; 1184], coins: [u8]) -> Encapsulation needs { NativeKem } fails { KemError } {
+    if coins.len != 32 { fail .Unavailable }
+    let ct = [0u8; 1088]
+    let ss = [0u8; 32]
+    let rc = NativeKem.encap(mut ct, mut ss, pk, coins)
+    if rc != 0 { std.crypto.Wipe.wipe_in_place(mut ss); fail .InvalidKey }
+    Encapsulation { ciphertext: ct, shared: SecretKey.take(mut ss) }
+}
+
+priv fn decapsulate(sk: KemSecret, ct: [u8; 1088]) -> SecretKey needs { NativeKem } fails { KemError } {
+    if sk.bytes.len() != 2400 { fail .InvalidKey }
+    let ss = [0u8; 32]
+    let rc = NativeKem.decap(mut ss, ct, sk.bytes)
+    if rc != 0 { std.crypto.Wipe.wipe_in_place(mut ss); fail .InvalidKey }
+    SecretKey.take(mut ss)
+}
+
+pub fn KemKeyPair.take_secret(move pair: KemKeyPair) -> KemSecret {
+    let KemKeyPair { public_key: _, secret } = pair
+    secret
+}
+
+pub fn Encapsulation.take_shared(move enc: Encapsulation) -> SecretKey {
+    let Encapsulation { ciphertext: _, shared } = enc
+    shared
+}

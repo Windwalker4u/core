@@ -1,0 +1,154 @@
+namespace bloodchat.core;
+
+priv fn sample_key(n: u8) -> bloodchat.crypto.SecretKey {
+    let source = [0u8; 32]
+    source[5] = n
+    bloodchat.crypto.SecretKey.take(mut source)
+}
+
+priv fn identity(signing: bloodchat.crypto.SecretKey, n: u8, prefix: str) -> PeerIdentity needs { bloodchat.crypto.Crypto } fails { InvalidPeer } {
+    let bytes = [0u8; 32]
+    bytes[0] = n
+    let base = std.text.repeat(prefix, 51)
+    PeerIdentity {
+        node: NodeId { bytes },
+        address: PeerAddr.parse("${base}q.b32.i2p")?,
+        signing_key: bloodchat.crypto.Crypto.sign_public(signing),
+    }
+}
+
+test "hybrid XX binds both peers and splits directional keys" {
+    provide { std.sys.Random.Live, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let a = sample_key(1)
+        defer bloodchat.crypto.SecretKey.wipe(move a)
+        let b = sample_key(2)
+        defer bloodchat.crypto.SecretKey.wipe(move b)
+        let sa = sample_key(3)
+        defer bloodchat.crypto.SecretKey.wipe(move sa)
+        let sb = sample_key(4)
+        defer bloodchat.crypto.SecretKey.wipe(move sb)
+        let alice = identity(a, 1, "a")?
+        let bob = identity(b, 2, "b")?
+        let init = Initiator.start()?
+        let resp = Responder.respond(init.hello, bob, sb, b) catch { _ => { Initiator.cancel(move init); fail HandshakeError.Authentication } }
+        assert !contains_key(resp.reply, bloodchat.crypto.Crypto.x_public(sb))
+        let result = Initiator.complete(move init, resp.reply, bob, alice, sa, a) catch { _ => { Responder.cancel(move resp); fail HandshakeError.Authentication } }
+        assert !contains_key(result.finish, bloodchat.crypto.Crypto.x_public(sa))
+        let server = Responder.accept(move resp, result.finish, alice) catch { _ => { Completion.wipe(move result); fail HandshakeError.Authentication } }
+        defer SessionKeys.wipe(move server)
+        let client = Completion.take_keys(move result)
+        defer SessionKeys.wipe(move client)
+        assert std.bytes.eq(client.handshake_hash, server.handshake_hash)
+        let ct = bloodchat.crypto.Crypto.aead_seal(client.tx, nonce_for(0), "", "ping")?
+        assert std.bytes.eq(bloodchat.crypto.Crypto.aead_open(server.rx, nonce_for(0), "", ct)?, "ping")
+        assert (try bloodchat.crypto.Crypto.aead_open(server.tx, nonce_for(0), "", ct)) is .Err(_)
+        let reply = bloodchat.crypto.Crypto.aead_seal(server.tx, nonce_for(0), "", "pong")?
+        assert std.bytes.eq(bloodchat.crypto.Crypto.aead_open(client.rx, nonce_for(0), "", reply)?, "pong")
+    }
+}
+
+priv fn contains_key(data: [u8], key: [u8; 32]) -> bool {
+    if data.len < 32 { return false }
+    for i in 0..=data.len - 32 {
+        if std.bytes.eq(data[i..i + 32], key) { return true }
+    }
+    false
+}
+
+test "reject a different destination, node or signing key and corrupted flights" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let a = sample_key(1)
+        defer bloodchat.crypto.SecretKey.wipe(move a)
+        let b = sample_key(2)
+        defer bloodchat.crypto.SecretKey.wipe(move b)
+        let sa = sample_key(3)
+        defer bloodchat.crypto.SecretKey.wipe(move sa)
+        let sb = sample_key(4)
+        defer bloodchat.crypto.SecretKey.wipe(move sb)
+        let alice = identity(a, 1, "a")?
+        let bob = identity(b, 2, "b")?
+        for mode in 0..8 {
+            let expected = if mode == 0 { identity(b, 2, "c")? }
+                else if mode == 1 { identity(b, 3, "b")? }
+                else if mode == 2 { identity(a, 2, "b")? }
+                else { identity(b, 2, "b")? }
+            let init = Initiator.start()?
+            let resp = Responder.respond(init.hello, bob, sb, b) catch { _ => { Initiator.cancel(move init); fail HandshakeError.Authentication } }
+            defer Responder.cancel(move resp)
+            let reply = resp.reply.clone()
+            if mode >= 3 {
+                let offsets = [0u64, 32, 1120, 1168, 1247]
+                let at = offsets[mode - 3]
+                reply[at] = reply[at] ^ 1u8
+            }
+            match try Initiator.complete(move init, reply, expected, alice, sa, a) {
+                .Err(e) => { assert e == HandshakeError.Authentication }
+                .Ok(result) => { Completion.wipe(move result); assert false }
+            }
+        }
+        let other = identity(a, 1, "z")?
+        let init = Initiator.start()?
+        let resp = Responder.respond(init.hello, bob, sb, b) catch { _ => { Initiator.cancel(move init); fail HandshakeError.Authentication } }
+        let result = Initiator.complete(move init, resp.reply, bob, alice, sa, a) catch { _ => { Responder.cancel(move resp); fail HandshakeError.Authentication } }
+        defer Completion.wipe(move result)
+        match try Responder.accept(move resp, result.finish, other) {
+            .Err(e) => { assert e == HandshakeError.Authentication }
+            .Ok(keys) => { SessionKeys.wipe(move keys); assert false }
+        }
+    }
+}
+
+test "reject malformed hello lengths before key exchange" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } {
+        let key = sample_key(1)
+        defer bloodchat.crypto.SecretKey.wipe(move key)
+        let alice = identity(key, 1, "a")?
+        let input = t.bytes(1215)
+        let data = std.bytes.Bytes.new()
+        if seed % 2 == 0 { data.push_bytes([0u8; 1217]) }
+        data.push_bytes(input)
+        match try Responder.respond(data, alice, key, key) {
+            .Err(e) => { assert e == HandshakeError.BadLength }
+            .Ok(resp) => { Responder.cancel(move resp); assert false }
+        }
+    }
+}
+
+test "missing KEM never starts a classical session" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } {
+        match try Initiator.start() {
+            .Err(e) => { assert e == HandshakeError.CryptoUnavailable }
+            .Ok(pending) => { Initiator.cancel(move pending); assert false }
+        }
+    }
+}
+
+test "reject short reply and corrupted finish" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.NativeKem, bloodchat.crypto.Crypto.PureBlood, bloodchat.crypto.Crypto.Hybrid } {
+        let a = sample_key(1)
+        defer bloodchat.crypto.SecretKey.wipe(move a)
+        let b = sample_key(2)
+        defer bloodchat.crypto.SecretKey.wipe(move b)
+        let sa = sample_key(3)
+        defer bloodchat.crypto.SecretKey.wipe(move sa)
+        let sb = sample_key(4)
+        defer bloodchat.crypto.SecretKey.wipe(move sb)
+        let alice = identity(a, 1, "a")?
+        let bob = identity(b, 2, "b")?
+        let pending = Initiator.start()?
+        match try Initiator.complete(move pending, [0u8; 1247], bob, alice, sa, a) {
+            .Err(e) => { assert e == HandshakeError.BadLength }
+            .Ok(done) => { Completion.wipe(move done); assert false }
+        }
+        let init = Initiator.start()?
+        let resp = Responder.respond(init.hello, bob, sb, b) catch { _ => { Initiator.cancel(move init); fail HandshakeError.Authentication } }
+        let done = Initiator.complete(move init, resp.reply, bob, alice, sa, a) catch { _ => { Responder.cancel(move resp); fail HandshakeError.Authentication } }
+        defer Completion.wipe(move done)
+        let finish = done.finish.clone()
+        finish[127] = finish[127] ^ 1u8
+        match try Responder.accept(move resp, finish, alice) {
+            .Err(e) => { assert e == HandshakeError.Authentication }
+            .Ok(keys) => { SessionKeys.wipe(move keys); assert false }
+        }
+    }
+}

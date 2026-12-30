@@ -49,7 +49,7 @@ shared_secret = HKDF-BLAKE2s(salt, x25519_ss || mlkem768_ss, "bloodchat-pq-v1")
 ```
 
 - **Overhead:** `ML-KEM-768` adds ~2.3 KB once per session (`1,184 B` pubkey + `1,088 B` ciphertext) and **0 extra bytes per message or media frame** after symmetric keys are established (`< 0.1 ms` CPU).
-- **Identity Binding:** Peers sign `(node_id || handshake_hash)` with `Ed25519` (+ optional `ML-DSA-65`), authenticating the exact same `NodeId` whether connected directly or via I2P blind relay.
+- **Identity binding** uses Ed25519 over `node_id || i2p_b32 || handshake_hash`. Both peers must supply a canonical I2P destination even on direct links. Each signature uses the running transcript hash immediately before its encrypted payload. See the [v1 handshake format](specs/002-pqnoise-transport/spec.md).
 
 ### 3.2 `Extension` Trait & Protocol Multiplexer
 ```blood
