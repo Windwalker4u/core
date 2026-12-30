@@ -24,6 +24,7 @@ priv layer PipeDirect(st: std.sync.Shared<std.sync.Mutex<PipeState>>): bloodchat
 
 priv struct LoopbackSamRouterState {
     next_fd: i32,
+    dest_counter: u64,
     replies: Map<i32, Vec<u8>>,
     stream_fds: Map<i32, bool>,
     relayed_stream_payloads: Vec<Vec<u8>>,
@@ -84,7 +85,12 @@ priv layer LoopbackSamRouterNet(st: std.sync.Shared<std.sync.Mutex<LoopbackSamRo
             let reply = if text.starts_with("HELLO VERSION") {
                 "HELLO REPLY RESULT=OK VERSION=3.3\n"
             } else if text.starts_with("DEST GENERATE") {
-                "DEST REPLY PUB=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ== PRIV=UFJJVg==\n"
+                s.dest_counter += 1
+                if s.dest_counter == 1 {
+                    "DEST REPLY PUB=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ== PRIV=UFJJVjE=\n"
+                } else {
+                    "DEST REPLY PUB=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg== PRIV=UFJJVjI=\n"
+                }
             } else if text.starts_with("SESSION CREATE STYLE=PRIMARY") {
                 "SESSION STATUS RESULT=OK DESTINATION=QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\n"
             } else if text.starts_with("SESSION ADD") {
@@ -142,7 +148,7 @@ priv layer LoopbackSamRouterNet(st: std.sync.Shared<std.sync.Mutex<LoopbackSamRo
     }
 }
 
-test "two peers establish their own X25519 keys, exchange direct DM, and fall back to SAMv3.3 I2P relay" {
+test "restored identities complete Hybrid PQNoise_XX handshake and exchange bidirectional DMs direct and via I2P relay" {
     let pipe = std.sync.Shared.new_mutex(PipeState {
         direct_blocked: false,
         direct_packets: [],
@@ -152,6 +158,7 @@ test "two peers establish their own X25519 keys, exchange direct DM, and fall ba
 
     let sam_st = std.sync.Shared.new_mutex(LoopbackSamRouterState {
         next_fd: 10,
+        dest_counter: 0,
         replies: Map.new(),
         stream_fds: Map.new(),
         relayed_stream_payloads: [],
@@ -160,7 +167,10 @@ test "two peers establish their own X25519 keys, exchange direct DM, and fall ba
 
     provide {
         std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
         bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+        bloodchat.core.MemStore,
         LoopbackSamRouterNet(sam_st),
         PipeDirect(pipe),
         bloodchat.i2p_relay.SamRelayBackend(
@@ -170,60 +180,87 @@ test "two peers establish their own X25519 keys, exchange direct DM, and fall ba
         ),
         bloodchat.i2p_relay.ComposedTransport(.DirectThenI2pRelay),
     } {
-        // Generate two independent peer identities with real Ed25519, X25519, and SAMv3.3 I2P destinations.
-        let alice_id = bloodchat.ext_identity.IdentityRecord.generate_with_sam(
+        // 1. Generate Alice & Bob identities with ML-KEM-768 + SAMv3.3 I2P destinations, persist encrypted, and wipe.
+        let alice_gen = bloodchat.ext_identity.IdentityRecord.generate_with_sam(
             true,
             bloodchat.i2p_relay.SamEndpoint.default_local(),
         )?
-        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice_id)
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice_gen)
+        bloodchat.ext_identity.save_encrypted_at("ks/alice", alice_gen, "alice-pass", bloodchat.ext_identity.KdfParams.fast_test())?
 
-        let bob_id = bloodchat.ext_identity.IdentityRecord.generate_with_sam(
+        let bob_gen = bloodchat.ext_identity.IdentityRecord.generate_with_sam(
             true,
             bloodchat.i2p_relay.SamEndpoint.default_local(),
         )?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move bob_gen)
+        bloodchat.ext_identity.save_encrypted_at("ks/bob", bob_gen, "bob-pass", bloodchat.ext_identity.KdfParams.fast_test())?
+
+        // 2. Restore both identities from encrypted storage.
+        let alice_id = bloodchat.ext_identity.load_encrypted_at("ks/alice", "alice-pass")?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move alice_id)
+        let bob_id = bloodchat.ext_identity.load_encrypted_at("ks/bob", "bob-pass")?
         defer bloodchat.ext_identity.IdentityRecord.wipe(move bob_id)
 
-        let .Some(bob_addr_ref) = bob_id.public.relay_addr else { assert false; return }
-        let .Some(alice_addr_ref) = alice_id.public.relay_addr else { assert false; return }
-        let bob_addr = bloodchat.core.PeerAddr.parse(bob_addr_ref.as_str())?
-        let alice_addr = bloodchat.core.PeerAddr.parse(alice_addr_ref.as_str())?
-
-        // Alice and Bob establish their own shared secret via Crypto.x25519 (no hardcoded key).
-        let alice = DmSession.establish(alice_id, bob_id.public, move bob_addr, true)?
+        // 3. Complete full 3-flight Hybrid PQNoise_XX (X25519 + ML-KEM-768) handshake.
+        let init = dm_handshake_start()?
+        let resp = dm_handshake_respond(init.hello, bob_id) catch {
+            e => {
+                bloodchat.core.Initiator.cancel(move init)
+                fail e
+            }
+        }
+        let done = dm_handshake_complete(move init, resp.reply, alice_id, bob_id.public) catch {
+            e => {
+                bloodchat.core.Responder.cancel(move resp)
+                fail e
+            }
+        }
+        let InitiatorFinish { finish_flight, session: alice } = done
         defer DmSession.wipe(move alice)
-        let bob = DmSession.establish(bob_id, alice_id.public, move alice_addr, false)?
+
+        let bob = dm_handshake_accept(move resp, finish_flight, bob_id, alice_id.public)?
         defer DmSession.wipe(move bob)
+        assert std.bytes.eq(alice.handshake_hash, bob.handshake_hash)
 
-        // 1. Direct P2P path succeeds.
-        let _ = alice.send_message("hello direct")?
-        let direct_wire = pipe.with_mutex(|mut s: PipeState| { s.direct_packets[0].clone() })
-        let msg1 = bob.open_message(direct_wire)?
-        assert msg1.seq == 1
-        assert std.bytes.eq(msg1.body, "hello direct")
+        // 4. Bidirectional direct P2P exchange (Alice -> Bob AND Bob -> Alice).
+        let _ = alice.send_message("alice->bob direct")?
+        let direct_a2b = pipe.with_mutex(|mut s: PipeState| { s.direct_packets[0].clone() })
+        let m1 = bob.open_message(direct_a2b)?
+        assert m1.seq == 1
+        assert std.bytes.eq(m1.body, "alice->bob direct")
 
-        // 2. Direct P2P is now blocked -> switches seamlessly to SAMv3.3 I2P blind relay.
+        let _ = bob.send_message("bob->alice direct")?
+        let direct_b2a = pipe.with_mutex(|mut s: PipeState| { s.direct_packets[1].clone() })
+        let m2 = alice.open_message(direct_b2a)?
+        assert m2.seq == 1
+        assert std.bytes.eq(m2.body, "bob->alice direct")
+
+        // 5. Block direct P2P -> bidirectional fallback through SAMv3.3 I2P blind relay.
         pipe.with_mutex(|mut s: PipeState| { s.direct_blocked = true })
-        let _ = alice.send_message("hello via i2p relay")?
-        let relay_wire = sam_st.with_mutex(|mut s: LoopbackSamRouterState| {
-            s.relayed_stream_payloads[0].clone()
-        })
-        let msg2 = bob.open_message(relay_wire)?
-        assert msg2.seq == 2
-        assert std.bytes.eq(msg2.body, "hello via i2p relay")
+        let _ = alice.send_message("alice->bob via i2p")?
+        let relay_a2b = sam_st.with_mutex(|mut s: LoopbackSamRouterState| { s.relayed_stream_payloads[0].clone() })
+        let m3 = bob.open_message(relay_a2b)?
+        assert m3.seq == 2
+        assert std.bytes.eq(m3.body, "alice->bob via i2p")
 
-        // 3. Replaying msg1 or msg2 must be rejected.
-        assert (try bob.open_message(direct_wire)) is .Err(.ReplayDetected)
-        assert (try bob.open_message(relay_wire)) is .Err(.ReplayDetected)
+        let _ = bob.send_message("bob->alice via i2p")?
+        let relay_b2a = sam_st.with_mutex(|mut s: LoopbackSamRouterState| { s.relayed_stream_payloads[1].clone() })
+        let m4 = alice.open_message(relay_b2a)?
+        assert m4.seq == 2
+        assert std.bytes.eq(m4.body, "bob->alice via i2p")
 
-        // 4. Tampering with ciphertext must fail AEAD authentication.
-        let wire3 = alice.seal_message("secret")?
-        let last = wire3.len() - 1
-        wire3[last] = wire3[last] ^ 1u8
-        assert (try bob.open_message(wire3)) is .Err(.AuthFailed)
+        // 6. Replay and tamper rejection.
+        assert (try bob.open_message(direct_a2b)) is .Err(.ReplayDetected)
+        assert (try alice.open_message(relay_b2a)) is .Err(.ReplayDetected)
+
+        let wire_tamper = alice.seal_message("secret")?
+        let last = wire_tamper.len() - 1
+        wire_tamper[last] = wire_tamper[last] ^ 1u8
+        assert (try bob.open_message(wire_tamper)) is .Err(.AuthFailed)
     }
 
-    assert pipe.with_mutex(|mut s: PipeState| { s.direct_packets.len() }) == 1
-    assert sam_st.with_mutex(|mut s: LoopbackSamRouterState| { s.relayed_stream_payloads.len() }) == 1
+    assert pipe.with_mutex(|mut s: PipeState| { s.direct_packets.len() }) == 2
+    assert sam_st.with_mutex(|mut s: LoopbackSamRouterState| { s.relayed_stream_payloads.len() }) == 2
 }
 
 test "DmExtension records protocol_id and inbound stream frames" {

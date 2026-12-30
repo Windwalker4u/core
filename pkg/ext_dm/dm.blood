@@ -9,6 +9,7 @@ pub enum DmError {
     InvalidEnvelope,
     TooLarge,
     CryptoFailed,
+    HandshakeFailed,
     AuthFailed,
     WrongRecipient,
     WrongSender,
@@ -31,63 +32,141 @@ pub struct DmMessage {
     pub body: Vec<u8>,
 }
 
-/// Linear 1:1 PQ-encrypted DM session state.
+/// Linear 1:1 Post-Quantum DM session holding separate directional `tx`/`rx` AEAD keys
+/// derived from a Hybrid `PQNoise_XX` (`X25519 + ML-KEM-768`) handshake.
 /// Must be explicitly wiped via `DmSession.wipe(move s)`.
 pub linear struct DmSession {
     pub local_node: bloodchat.core.NodeId,
     pub peer_node: bloodchat.core.NodeId,
     pub peer_addr: bloodchat.core.PeerAddr,
-    pub is_initiator: bool,
-    priv session_key: bloodchat.crypto.SecretKey,
+    pub handshake_hash: [u8; 32],
+    priv keys: bloodchat.core.SessionKeys,
     pub next_tx_seq: u64,
     pub highest_rx_seq: u64,
     pub has_rx: bool,
 }
 
-/// Establishes a 1:1 DM session directly from two peer identities using X25519 key agreement
-/// via `service Crypto` (no hardcoded shared secret).
-pub fn DmSession.establish(
-    local_id: bloodchat.ext_identity.IdentityRecord,
-    peer_pub: bloodchat.ext_identity.PublicIdentity,
+/// Constructs a bidirectional `DmSession` from completed Hybrid `PQNoise_XX` `SessionKeys`.
+pub fn DmSession.from_session_keys(
+    local_node: bloodchat.core.NodeId,
+    peer_node: bloodchat.core.NodeId,
     move peer_addr: bloodchat.core.PeerAddr,
-    is_initiator: bool,
-) -> DmSession needs { bloodchat.crypto.Crypto } fails { DmError } {
-    let local_x = local_id.x25519_key() catch { _ => fail .CryptoFailed }
-    defer bloodchat.crypto.SecretKey.wipe(move local_x)
-    let shared = bloodchat.crypto.Crypto.x25519(local_x, peer_pub.x25519_pub) catch {
-        _ => fail .CryptoFailed
-    }
+    move keys: bloodchat.core.SessionKeys,
+) -> DmSession {
+    let handshake_hash = keys.handshake_hash
     DmSession {
-        local_node: local_id.public.node_id,
-        peer_node: peer_pub.node_id,
+        local_node,
+        peer_node,
         peer_addr,
-        is_initiator,
-        session_key: shared,
+        handshake_hash,
+        keys,
         next_tx_seq: 1,
         highest_rx_seq: 0,
         has_rx: false,
     }
 }
 
-/// Derives a 1:1 DM session key from a hybrid PQ/X25519 shared secret via `Crypto.hkdf`.
-pub fn DmSession.from_shared_secret(
-    local_node: bloodchat.core.NodeId,
-    peer_node: bloodchat.core.NodeId,
-    move peer_addr: bloodchat.core.PeerAddr,
-    is_initiator: bool,
-    shared_secret: [u8],
-) -> DmSession needs { bloodchat.crypto.Crypto } {
-    let key = bloodchat.crypto.Crypto.hkdf("bloodchat-dm-salt-v1", shared_secret, PROTOCOL_ID)
-    DmSession {
-        local_node,
-        peer_node,
-        peer_addr,
-        is_initiator,
-        session_key: key,
-        next_tx_seq: 1,
-        highest_rx_seq: 0,
-        has_rx: false,
+/// Completes the initiator side of a 3-flight Hybrid `PQNoise_XX` (`X25519 + ML-KEM-768`)
+/// handshake using `local_id` and expected `peer_pub`, returning the finish flight and live `DmSession`.
+pub linear struct InitiatorFinish {
+    pub finish_flight: Vec<u8>,
+    pub session: DmSession,
+}
+
+pub fn dm_handshake_start() -> bloodchat.core.Initiator needs { bloodchat.crypto.Crypto } fails { DmError } {
+    bloodchat.core.Initiator.start() catch { _ => fail .HandshakeFailed }
+}
+
+pub fn dm_handshake_respond(
+    hello: [u8],
+    local_id: bloodchat.ext_identity.IdentityRecord,
+) -> bloodchat.core.Responder needs { bloodchat.crypto.Crypto } fails { DmError } {
+    let local_peer = local_id.public.to_peer_identity() catch { _ => fail .HandshakeFailed }
+    let dh = local_id.x25519_key() catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move dh)
+    let sign = local_id.ed25519_key() catch { _ => fail .CryptoFailed }
+    defer bloodchat.crypto.SecretKey.wipe(move sign)
+    bloodchat.core.Responder.respond(hello, local_peer, dh, sign) catch { _ => fail .HandshakeFailed }
+}
+
+pub fn dm_handshake_complete(
+    move pending: bloodchat.core.Initiator,
+    reply: [u8],
+    local_id: bloodchat.ext_identity.IdentityRecord,
+    expected_peer: bloodchat.ext_identity.PublicIdentity,
+) -> InitiatorFinish needs { bloodchat.crypto.Crypto } fails { DmError } {
+    let expected = expected_peer.to_peer_identity() catch {
+        _ => {
+            bloodchat.core.Initiator.cancel(move pending)
+            fail .HandshakeFailed
+        }
     }
+    let local_peer = local_id.public.to_peer_identity() catch {
+        _ => {
+            bloodchat.core.Initiator.cancel(move pending)
+            fail .HandshakeFailed
+        }
+    }
+    let dh = local_id.x25519_key() catch {
+        _ => {
+            bloodchat.core.Initiator.cancel(move pending)
+            fail .CryptoFailed
+        }
+    }
+    defer bloodchat.crypto.SecretKey.wipe(move dh)
+    let sign = local_id.ed25519_key() catch {
+        _ => {
+            bloodchat.core.Initiator.cancel(move pending)
+            fail .CryptoFailed
+        }
+    }
+    defer bloodchat.crypto.SecretKey.wipe(move sign)
+
+    let completion = bloodchat.core.Initiator.complete(move pending, reply, expected, local_peer, dh, sign) catch {
+        _ => fail .HandshakeFailed
+    }
+    let finish_flight = completion.finish.clone()
+    let keys = bloodchat.core.Completion.take_keys(move completion)
+    let .Some(addr_ref) = expected_peer.relay_addr else {
+        bloodchat.core.SessionKeys.wipe(move keys)
+        fail .HandshakeFailed
+    }
+    let peer_addr = bloodchat.core.PeerAddr.parse(addr_ref.as_str()) catch {
+        bloodchat.core.InvalidPeer {} => {
+            bloodchat.core.SessionKeys.wipe(move keys)
+            fail .HandshakeFailed
+        }
+    }
+    let session = DmSession.from_session_keys(local_id.public.node_id, expected_peer.node_id, move peer_addr, move keys)
+    InitiatorFinish { finish_flight, session }
+}
+
+pub fn dm_handshake_accept(
+    move pending: bloodchat.core.Responder,
+    finish: [u8],
+    local_id: bloodchat.ext_identity.IdentityRecord,
+    expected_peer: bloodchat.ext_identity.PublicIdentity,
+) -> DmSession needs { bloodchat.crypto.Crypto } fails { DmError } {
+    let expected = expected_peer.to_peer_identity() catch {
+        _ => {
+            bloodchat.core.Responder.cancel(move pending)
+            fail .HandshakeFailed
+        }
+    }
+    let keys = bloodchat.core.Responder.accept(move pending, finish, expected) catch {
+        _ => fail .HandshakeFailed
+    }
+    let .Some(addr_ref) = expected_peer.relay_addr else {
+        bloodchat.core.SessionKeys.wipe(move keys)
+        fail .HandshakeFailed
+    }
+    let peer_addr = bloodchat.core.PeerAddr.parse(addr_ref.as_str()) catch {
+        bloodchat.core.InvalidPeer {} => {
+            bloodchat.core.SessionKeys.wipe(move keys)
+            fail .HandshakeFailed
+        }
+    }
+    DmSession.from_session_keys(local_id.public.node_id, expected_peer.node_id, move peer_addr, move keys)
 }
 
 pub fn DmSession.wipe(move sess: DmSession) {
@@ -95,33 +174,31 @@ pub fn DmSession.wipe(move sess: DmSession) {
         local_node: _,
         peer_node: _,
         peer_addr: _,
-        is_initiator: _,
-        session_key,
+        handshake_hash: _,
+        keys,
         next_tx_seq: _,
         highest_rx_seq: _,
         has_rx: _,
     } = sess
-    bloodchat.crypto.SecretKey.wipe(move session_key)
+    bloodchat.core.SessionKeys.wipe(move keys)
 }
 
-priv fn make_nonce(is_initiator: bool, seq: u64) -> [u8; 12] {
+priv fn make_nonce(seq: u64) -> [u8; 12] {
     let n = [0u8; 12]
-    n[0] = if is_initiator { 1u8 } else { 2u8 }
-    n[4] = ((seq >> 56) & 0xff).to_u8()
-    n[5] = ((seq >> 48) & 0xff).to_u8()
-    n[6] = ((seq >> 40) & 0xff).to_u8()
-    n[7] = ((seq >> 32) & 0xff).to_u8()
-    n[8] = ((seq >> 24) & 0xff).to_u8()
-    n[9] = ((seq >> 16) & 0xff).to_u8()
-    n[10] = ((seq >> 8) & 0xff).to_u8()
-    n[11] = (seq & 0xff).to_u8()
+    std.bytes.store_u64_le_slice(mut n, 4, seq)
     n
 }
 
-priv fn build_aad(sender: bloodchat.core.NodeId, recipient: bloodchat.core.NodeId, seq: u64) -> Vec<u8> {
+priv fn build_aad(
+    handshake_hash: [u8; 32],
+    sender: bloodchat.core.NodeId,
+    recipient: bloodchat.core.NodeId,
+    seq: u64,
+) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str(PROTOCOL_ID)
     out.push_byte(DM_ENVELOPE_VERSION)
+    out.push_bytes(handshake_hash)
     out.push_bytes(sender.bytes)
     out.push_bytes(recipient.bytes)
     out.push_u64_be(seq)
@@ -160,7 +237,6 @@ priv fn read_u64_be(raw: [u8], pos: u64) -> u64 fails { DmError } {
 
 /// Decodes a wire `DmEnvelope` with strict length bounds.
 pub fn decode_envelope(raw: [u8]) -> DmEnvelope fails { DmError } {
-    // 4 magic + 1 ver + 32 sender + 32 recipient + 8 seq + 12 nonce + 4 ct_len = 93 bytes
     if raw.len < 93 { fail .InvalidEnvelope }
     if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'D' || raw[3] != 'M' { fail .InvalidEnvelope }
     let version = raw[4]
@@ -189,16 +265,16 @@ pub fn decode_envelope(raw: [u8]) -> DmEnvelope fails { DmError } {
     }
 }
 
-/// Encrypts `plaintext` into a wire `DmEnvelope` bound to `(sender, recipient, seq)`.
+/// Encrypts `plaintext` with `sess.tx_key` into a wire `DmEnvelope` bound to the handshake hash.
 pub fn DmSession.seal_message(
     mut sess: DmSession,
     plaintext: [u8],
 ) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { DmError } {
     if plaintext.len > MAX_DM_PAYLOAD_LEN { fail .TooLarge }
     let seq = sess.next_tx_seq
-    let nonce = make_nonce(sess.is_initiator, seq)
-    let aad = build_aad(sess.local_node, sess.peer_node, seq)
-    let ct = bloodchat.crypto.Crypto.aead_seal(sess.session_key, nonce, aad, plaintext) catch {
+    let nonce = make_nonce(seq)
+    let aad = build_aad(sess.handshake_hash, sess.local_node, sess.peer_node, seq)
+    let ct = bloodchat.crypto.Crypto.aead_seal(sess.keys.tx, nonce, aad, plaintext) catch {
         _ => fail .CryptoFailed
     }
     sess.next_tx_seq += 1
@@ -212,7 +288,7 @@ pub fn DmSession.seal_message(
     })?
 }
 
-/// Authenticates, replay-checks, and decrypts an inbound wire `DmEnvelope`.
+/// Authenticates, replay-checks, and decrypts an inbound wire `DmEnvelope` with `sess.rx_key`.
 pub fn DmSession.open_message(
     mut sess: DmSession,
     wire: [u8],
@@ -223,8 +299,8 @@ pub fn DmSession.open_message(
     if env.seq == 0 || (sess.has_rx && env.seq <= sess.highest_rx_seq) {
         fail .ReplayDetected
     }
-    let aad = build_aad(env.sender, env.recipient, env.seq)
-    let body = bloodchat.crypto.Crypto.aead_open(sess.session_key, env.nonce, aad, env.ciphertext) catch {
+    let aad = build_aad(sess.handshake_hash, env.sender, env.recipient, env.seq)
+    let body = bloodchat.crypto.Crypto.aead_open(sess.keys.rx, env.nonce, aad, env.ciphertext) catch {
         _ => fail .AuthFailed
     }
     sess.highest_rx_seq = env.seq

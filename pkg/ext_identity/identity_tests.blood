@@ -16,8 +16,14 @@ priv fn sample_i2p_dest_b64() -> str fails { std.Malformed } {
     out.to_str()?
 }
 
-test "generate, encrypt, persist, reload, and cryptographically verify Ed25519, X25519, and I2P destination" {
-    provide { std.sys.Random.Live, bloodchat.crypto.Crypto.PureBlood, bloodchat.core.MemStore } {
+test "generate, encrypt, persist, reload, and verify Ed25519, X25519, usable ML-KEM-768, and I2P destination" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.NativeKem,
+        bloodchat.crypto.Crypto.PureBlood,
+        bloodchat.crypto.Crypto.Hybrid,
+        bloodchat.core.MemStore,
+    } {
         let dest_pub = sample_i2p_dest_b64()?
         let expected_b32 = bloodchat.i2p_relay.peer_addr_from_i2p_destination(dest_pub)?
 
@@ -34,7 +40,7 @@ test "generate, encrypt, persist, reload, and cryptographically verify Ed25519, 
             assert false
         }
 
-        // Reopen keystore and verify Ed25519 signing/verification and I2P destination.
+        // Reopen keystore and verify Ed25519, X25519, usable ML-KEM-768 public key, and I2P destination.
         let loaded = load_encrypted("correct-horse-battery-staple")?
         defer IdentityRecord.wipe(move loaded)
         assert std.bytes.eq(loaded.public.node_id.bytes, expected_node.bytes)
@@ -42,6 +48,11 @@ test "generate, encrypt, persist, reload, and cryptographically verify Ed25519, 
         assert loaded.public.relay_dest_pub == dest_pub
         let loaded_addr = if loaded.public.relay_addr is .Some(a) { a.as_str() } else { "" }
         assert loaded_addr == expected_b32.as_str()
+
+        // Verify restored ML-KEM-768 public key accepts real FIPS 203 encapsulation.
+        let enc = bloodchat.crypto.Crypto.mlkem768_encap(loaded.public.mlkem768_pub)?
+        let enc_ss = bloodchat.crypto.Encapsulation.take_shared(move enc)
+        bloodchat.crypto.SecretKey.wipe(move enc_ss)
 
         // Verify real Ed25519 public key against a signature produced by the reopened secret key.
         let ed_sk = loaded.ed25519_key()?
@@ -80,6 +91,16 @@ test "generate, encrypt, persist, reload, and cryptographically verify Ed25519, 
     }
 }
 
+test "generate fails closed when ML-KEM-768 is required but unavailable" {
+    provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } {
+        if (try IdentityRecord.generate(true, "", [])) is .Ok(unexpected) {
+            IdentityRecord.wipe(move unexpected)
+            assert false
+        }
+        assert true
+    }
+}
+
 test "generate rejects invalid I2P destination base64" {
     provide { std.sys.Random.Fixed, bloodchat.crypto.Crypto.PureBlood } {
         if (try IdentityRecord.generate(false, "not valid base64!!!", [])) is .Ok(unexpected) {
@@ -108,7 +129,7 @@ test "TOFU fingerprint verification trusts first use, matches repeat, and flags 
             ed25519_pub: mutated_ed,
             x25519_pub: rec.public.x25519_pub,
             has_mlkem768: rec.public.has_mlkem768,
-            mlkem768_pub_digest: rec.public.mlkem768_pub_digest,
+            mlkem768_pub: rec.public.mlkem768_pub,
             relay_dest_pub: "",
             relay_addr: .None,
         }
