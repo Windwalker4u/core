@@ -4,7 +4,8 @@ pub const RECONCILE_BUCKETS: u64 = 64;
 pub const BLOOM_NUM_HASHES: u8 = 4;
 pub const MAX_BLOOM_BYTES: u64 = 65536;
 pub const MAX_WIRE_RECORDS: u64 = 8192;
-pub const MAX_WIRE_RECORD_LEN: u64 = 131072;
+/// Larger than max encoded `RoomEvent` (131,072 B ciphertext + headers/parents/signature ~132 KiB).
+pub const MAX_WIRE_RECORD_LEN: u64 = 139264;
 
 @derive(Copy, std.Eq)
 pub enum ReconcileError {
@@ -262,27 +263,47 @@ pub fn ReconcileSet.build_digest(set: ReconcileSet) -> ReconcileDigest needs { b
     }
 }
 
-/// Responder handles Round Trip 1: skips matching prefix buckets and returns all events
-/// in differing buckets that are NOT in the requester's Bloom filter.
-pub fn ReconcileSet.respond_step1(remote: ReconcileSet, req: ReconcileDigest) -> ReconcileStep1Reply needs { bloodchat.crypto.Crypto } {
+/// Responder handles Round Trip 1 with explicit pagination (`offset`, `page_limit`),
+/// allowing rooms with >`MAX_WIRE_RECORDS` missing events to sync across bounded pages.
+pub fn ReconcileSet.respond_step1_paged(
+    remote: ReconcileSet,
+    req: ReconcileDigest,
+    offset: u64,
+    page_limit: u64,
+) -> (ReconcileStep1Reply, bool) needs { bloodchat.crypto.Crypto } {
     let remote_hashes = compute_bucket_hashes(remote.records)
     let diff_bucket: Vec<bool> = []
     for b in 0..RECONCILE_BUCKETS {
         let same = b < req.bucket_hashes.len() && std.bytes.eq(remote_hashes[b], req.bucket_hashes[b])
         diff_bucket.push(!same)
     }
+    let cap = if page_limit == 0 || page_limit > MAX_WIRE_RECORDS { MAX_WIRE_RECORDS } else { page_limit }
     let events: Vec<EncryptedRecord> = []
-    for i in 0..remote.records.len() {
+    let matched: u64 = 0
+    let has_more = for i in 0..remote.records.len() {
         let rec = remote.records[i]
         let b = bucket_of(rec.id)
         if diff_bucket[b] && !req.bloom.might_contain(rec.id) {
-            events.push(EncryptedRecord { id: rec.id, ciphertext: rec.ciphertext.clone() })
+            if matched >= offset {
+                if events.len() < cap {
+                    events.push(EncryptedRecord { id: rec.id, ciphertext: rec.ciphertext.clone() })
+                } else {
+                    break true
+                }
+            }
+            matched += 1
         }
+    } else {
+        false
     }
-    ReconcileStep1Reply {
-        events,
-        remote_bucket_hashes: remote_hashes,
-    }
+    (ReconcileStep1Reply { events, remote_bucket_hashes: remote_hashes }, has_more)
+}
+
+/// Responder handles Round Trip 1: skips matching prefix buckets and returns up to `MAX_WIRE_RECORDS`
+/// events in differing buckets that are NOT in the requester's Bloom filter.
+pub fn ReconcileSet.respond_step1(remote: ReconcileSet, req: ReconcileDigest) -> ReconcileStep1Reply needs { bloodchat.crypto.Crypto } {
+    let (reply, _) = remote.respond_step1_paged(req, 0, MAX_WIRE_RECORDS)
+    reply
 }
 
 /// Requester verifies and applies Round Trip 1 events (rejecting any record whose content

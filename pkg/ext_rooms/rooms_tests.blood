@@ -169,15 +169,51 @@ test "GroupCipher prevents nonce reuse, impersonation, and message loss, and rot
         let bob_e2 = bob2.open_event(decode_room_event(encode_room_event(ev_e2)?)?)?
         assert std.bytes.eq(bob_e2, p_e2)
 
-        // Excluded Carol (stuck on epoch 1) fails EpochMismatch on epoch-2 event!
-        assert (try carol.open_event(decode_room_event(encode_room_event(ev_e2)?)?)) is .Err(.EpochMismatch)
+        // Excluded Carol building an epoch-2 cipher with the OLD epoch-1 secret MUST fail AuthFailed
+        // (proving rotate_on_revoke genuinely rotated cryptographic keys, not just epoch numbers!).
+        let old_sec_for_e2 = make_seed(90)
+        let carol_stale_e2 = GroupCipher.init("room-alpha", pub_c, 2, mut old_sec_for_e2, [pub_a, pub_b, pub_c])?
+        defer GroupCipher.wipe(move carol_stale_e2)
+        assert (try carol_stale_e2.open_event(decode_room_event(encode_room_event(ev_e2)?)?)) is .Err(.AuthFailed)
+
+        // Revoked Carol trying to keep posting new events marked as epoch 1 is rejected as MemberRevoked!
+        let carol_e1_post = carol.seal("sneaky-old-epoch-post")?
+        let carol_e1_ev = create_room_event("room-alpha", kc, carol_e1_post, [], 5)?
+        assert (try bob2.open_event(decode_room_event(encode_room_event(carol_e1_ev)?)?)) is .Err(.MemberRevoked)
+
+        // Peer catching up after revocation: pre-revocation event from Carol that IS an ancestor of
+        // MemberRevoke succeeds in both RoomDag.insert and GroupCipher.open_event_in_dag, while
+        // Carol's non-ancestor post-revocation epoch-1 event is rejected by BOTH!
+        let catchup_dag = RoomDag.new_with_members("room-alpha", [pub_a, pub_b, pub_c])?
+        let carol_pre_s = carol.seal("legit-pre-revoke")?
+        let carol_pre_ev = create_room_event("room-alpha", kc, carol_pre_s, [], 1)?
+        let rev_s = alice2.seal(encode_payload(.MemberRevoke { member: pub_c, new_epoch: 2 })?)?
+        let rev_ev = create_room_event("room-alpha", ka, rev_s, [carol_pre_ev.event_id], 2)?
+        assert catchup_dag.insert(decode_room_event(encode_room_event(rev_ev)?)?)?
+        catchup_dag.record_revocation(pub_c, rev_ev.event_id, 2)
+        assert catchup_dag.insert(decode_room_event(encode_room_event(carol_pre_ev)?)?)?
+        let opened_pre = bob2.open_event_in_dag(decode_room_event(encode_room_event(carol_pre_ev)?)?, catchup_dag)?
+        assert std.bytes.eq(opened_pre, "legit-pre-revoke")
+        assert (try catchup_dag.insert(decode_room_event(encode_room_event(carol_e1_ev)?)?)) is .Err(.MemberRevoked)
+        assert (try bob2.open_event_in_dag(carol_e1_ev, catchup_dag)) is .Err(.MemberRevoked)
+
+        // Live message 100 arriving before missed message 0 (gap > 64): BOTH open cleanly (no lost catch-up!).
+        let missed0_ev = create_room_event("room-alpha", ka, alice2.seal("missed-0")?, [], 6)?
+        let k_skip: u32 = 0
+        while k_skip < 99 {
+            let _ = alice2.seal("skip")?
+            k_skip += 1
+        }
+        let live100_ev = create_room_event("room-alpha", ka, alice2.seal("live-100")?, [], 7)?
+        assert std.bytes.eq(bob2.open_event(live100_ev)?, "live-100")
+        assert std.bytes.eq(bob2.open_event(missed0_ev)?, "missed-0")
 
         // Carol trying to send a new event in epoch 2 is rejected as MemberRevoked by Bob
         let sec_fake = make_seed(99)
         let carol_fake = GroupCipher.init("room-alpha", pub_c, 2, mut sec_fake, [pub_c])?
         defer GroupCipher.wipe(move carol_fake)
         let c_sealed = carol_fake.seal("forged")?
-        let c_ev = create_room_event("room-alpha", kc, c_sealed, [], 5)?
+        let c_ev = create_room_event("room-alpha", kc, c_sealed, [], 8)?
         assert (try bob2.open_event(c_ev)) is .Err(.MemberRevoked)
     }
 }
@@ -255,6 +291,21 @@ test "Merkle DAG enforces membership, bounds lamport_ts, and merges concurrent b
         assert std.bytes.eq(dag1.merkle_root(), dag2.merkle_root())
         assert dag1.heads().len() == 1
         assert std.bytes.eq(dag1.heads()[0], merge_ev.event_id)
+
+        // Busy room with > 16 concurrent open heads: select_parents caps at MAX_PARENTS (16) cleanly!
+        let busy_dag = RoomDag.new_with_members("dag-room", members)?
+        let h_i: u32 = 0
+        while h_i < 20 {
+            let hs = ca.seal("concurrent-${h_i}")?
+            let hev = create_room_event("dag-room", ka, hs, [], 1)?
+            assert busy_dag.insert(move hev)?
+            h_i += 1
+        }
+        assert busy_dag.heads().len() == 20
+        let capped_parents = busy_dag.select_parents()
+        assert capped_parents.len() == MAX_PARENTS
+        let merge_busy = create_room_event("dag-room", ka, ca.seal("merge-20")?, capped_parents, 2)?
+        assert busy_dag.insert(move merge_busy)?
 
         let ext = RoomExtension.new()
         assert ext.protocol_id() == "bc/rooms/1"
@@ -349,7 +400,7 @@ priv fn run_25_peer_i2p_sim(seed: u64) -> ([u8; 32], u64, u64) needs { bloodchat
             "sim-room-25",
             sk,
             sealed,
-            dags[sender.to_u64()].heads(),
+            dags[sender.to_u64()].select_parents(),
             dags[sender.to_u64()].next_lamport_ts(),
         )?
         let wire = encode_room_event(ev)?
@@ -394,7 +445,7 @@ priv fn run_25_peer_i2p_sim(seed: u64) -> ([u8; 32], u64, u64) needs { bloodchat
         "sim-room-25",
         sk0,
         revoke_sealed,
-        dags[0].heads(),
+        dags[0].select_parents(),
         dags[0].next_lamport_ts(),
     ) catch {
         e => { GroupCipher.wipe(move gc0_e1); fail e }
@@ -418,19 +469,18 @@ priv fn run_25_peer_i2p_sim(seed: u64) -> ([u8; 32], u64, u64) needs { bloodchat
         "sim-room-25",
         sk0,
         post_revoke_sealed,
-        dags[0].heads(),
+        dags[0].select_parents(),
         dags[0].next_lamport_ts(),
     )?
     let wire_e2 = encode_room_event(ev_e2)?
     let _ = sync_sets[0].insert_ciphertext(wire_e2)
     let _ = dags[0].insert(move ev_e2)?
 
-    // Verify revoked peer 24 (stuck on epoch 1) fails EpochMismatch on epoch-2 event,
-    // while active peer 1 (who runs real rotate_on_revoke) decrypts it via open_event!
+    // Verify revoked peer 24 building an epoch-2 cipher with the OLD epoch-1 secret fails AuthFailed!
     let es1_p24 = epoch1_sec
-    let gc24 = GroupCipher.init("sim-room-25", pubs[24], 1, mut es1_p24, pubs)?
+    let gc24 = GroupCipher.init("sim-room-25", pubs[24], 2, mut es1_p24, pubs)?
     defer GroupCipher.wipe(move gc24)
-    assert (try gc24.open_event(decode_room_event(wire_e2)?)) is .Err(.EpochMismatch)
+    assert (try gc24.open_event(decode_room_event(wire_e2)?)) is .Err(.AuthFailed)
 
     let es1_p1 = epoch1_sec
     let gc1_e1 = GroupCipher.init("sim-room-25", pubs[1], 1, mut es1_p1, pubs)?
@@ -717,6 +767,10 @@ test "pkg/verify exhaustively proves membership and key-rotation invariants and 
         let post_ev = create_room_event("verify-room", k0, post_s, [], 1)?
         let opened = gc1_r.open_event(decode_room_event(encode_room_event(post_ev)?)?)?
         assert std.bytes.eq(opened, "post-revoke-check")
+        let stale_e2_sec = make_seed(101)
+        let gc2_stale_e2 = GroupCipher.init("verify-room", p2, 2, mut stale_e2_sec, [p0, p1, p2])?
+        defer GroupCipher.wipe(move gc2_stale_e2)
+        assert (try gc2_stale_e2.open_event(decode_room_event(encode_room_event(post_ev)?)?)) is .Err(.AuthFailed)
         assert (try gc2_revoked.open_event(post_ev)) is .Err(.EpochMismatch)
     }
 }

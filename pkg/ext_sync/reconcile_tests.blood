@@ -80,6 +80,28 @@ test "Bloom and Merkle prefix set reconciliation catches up 1200 missed encrypte
         let wire_r2 = encode_step2_reply(r2)?
         let parsed_r2 = decode_step2_reply(wire_r2)?
         assert parsed_r2.events.len() == 1
+
+        // Pagination check: respond_step1_paged splits missing events cleanly across bounded pages
+        let empty_local = ReconcileSet.new()
+        let empty_d = empty_local.build_digest()
+        let (page1, more1) = remote.respond_step1_paged(empty_d, 0, 500)
+        assert page1.events.len() == 500 && more1
+        let (page2, more2) = remote.respond_step1_paged(empty_d, 500, 500)
+        assert page2.events.len() == 500 && more2
+        let (page3, more3) = remote.respond_step1_paged(empty_d, 1000, 500)
+        assert page3.events.len() == 400 && !more3
+
+        // Max-sized encoded RoomEvent (~132 KiB) fits within MAX_WIRE_RECORD_LEN
+        let big_buf = std.bytes.Bytes.with_capacity(132000)
+        let bi: u64 = 0
+        while bi < 132000 { big_buf.push_byte(0xABu8); bi += 1 }
+        let big_bytes = big_buf.into_vec()
+        let big_id = content_record_id(big_bytes)
+        let big_wire = encode_step2_reply(ReconcileStep2Reply {
+            events: [EncryptedRecord { id: big_id, ciphertext: big_bytes }],
+        })?
+        let big_parsed = decode_step2_reply(big_wire)?
+        assert big_parsed.events.len() == 1 && big_parsed.events[0].ciphertext.len() == 132000
     }
 }
 

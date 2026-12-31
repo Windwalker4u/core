@@ -442,18 +442,20 @@ pub fn decode_payload(raw: [u8]) -> RoomPayload fails { RoomError } {
 // 3. GroupCipher v0.1: Ratcheted Sender Keys with Epoch Rotation on Revocation
 // ---------------------------------------------------------------------------
 
-priv fn derive_sender_chain_key(
+priv fn derive_msg_key(
     room_id: str,
     epoch: u32,
     sender_pub: [u8; 32],
     sender_salt: [u8; 16],
+    msg_index: u32,
     epoch_secret: [u8; 32],
 ) -> bloodchat.crypto.SecretKey needs { bloodchat.crypto.Crypto } {
     let info = std.bytes.Bytes.new()
-    info.push_str("bloodchat-sender-key-v2:")
+    info.push_str("bloodchat-sender-msg-key-v3:")
     info.push_str(room_id)
     push_u32_be(mut info, epoch)
     info.push_bytes(sender_salt)
+    push_u32_be(mut info, msg_index)
     bloodchat.crypto.Crypto.hkdf(sender_pub, epoch_secret, info.view_of())
 }
 
@@ -463,29 +465,6 @@ priv fn fresh_group_salt() -> [u8; 16] needs { bloodchat.crypto.Crypto } fails {
     let out = [0u8; 16]
     for i in 0..16 { out[i] = rnd[i] }
     out
-}
-
-priv fn ratchet_step(
-    mut chain_key: bloodchat.crypto.SecretKey,
-    room_id: str,
-    epoch: u32,
-    sender_pub: [u8; 32],
-    msg_index: u32,
-) -> bloodchat.crypto.SecretKey needs { bloodchat.crypto.Crypto } {
-    let step_bytes = std.bytes.Bytes.new()
-    step_bytes.push_str("bc-ratchet-step:")
-    step_bytes.push_str(room_id)
-    push_u32_be(mut step_bytes, epoch)
-    step_bytes.push_bytes(sender_pub)
-    push_u32_be(mut step_bytes, msg_index)
-    let step_digest = bloodchat.crypto.Crypto.blake2s(step_bytes.view_of())
-    let step_input = bloodchat.crypto.SecretKey.take(mut step_digest)
-    defer bloodchat.crypto.SecretKey.wipe(move step_input)
-
-    let zero = [0u8; 32]
-    let msg_key = bloodchat.crypto.SecretKey.take(mut zero)
-    bloodchat.crypto.Crypto.noise_mix(mut chain_key, mut msg_key, step_input)
-    msg_key
 }
 
 priv fn sender_aead_nonce(epoch: u32, msg_index: u32) -> [u8; 12] {
@@ -526,47 +505,19 @@ pub struct SealedGroupMessage {
     pub ciphertext: Vec<u8>,
 }
 
-@derive(Copy, std.Eq)
-priv struct GroupReplayWindow {
-    initialized: bool,
-    highest: u32,
-    mask: u64,
-}
-
-priv fn group_win_check(w: GroupReplayWindow, idx: u32) -> bool {
-    if !w.initialized { return true }
-    if idx > w.highest { return true }
-    let diff = (w.highest - idx).to_u64()
-    if diff >= 64u64 { return false }
-    (w.mask & (1u64 << diff)) == 0u64
-}
-
-priv fn group_win_record(w: GroupReplayWindow, idx: u32) -> GroupReplayWindow {
-    if !w.initialized {
-        return GroupReplayWindow { initialized: true, highest: idx, mask: 1u64 }
-    }
-    if idx > w.highest {
-        let shift = (idx - w.highest).to_u64()
-        let next_mask = if shift >= 64u64 { 1u64 } else { (w.mask << shift) | 1u64 }
-        return GroupReplayWindow { initialized: true, highest: idx, mask: next_mask }
-    }
-    let diff = (w.highest - idx).to_u64()
-    if diff < 64u64 {
-        return GroupReplayWindow { initialized: true, highest: w.highest, mask: w.mask | (1u64 << diff) }
-    }
-    w
-}
-
 priv struct ArchivedEpoch {
     epoch: u32,
     epoch_secret: Vec<u8>,
+    members: Vec<[u8; 32]>,
 }
 
-/// Linear ratcheted Sender Keys group cipher for a single room member.
-/// Enforces explicit wiping of epoch secrets and own chain key via `GroupCipher.wipe`,
-/// mixes a fresh per-session random `local_salt` to prevent nonce reuse on restarts,
-/// retains up to `MAX_ARCHIVED_EPOCHS` old epoch secrets for late offline catch-up,
-/// and requires Ed25519 signature verification (`open_event`) before decrypting.
+/// Linear Sender Keys group cipher for a single room member.
+/// Enforces explicit wiping of epoch secrets via `GroupCipher.wipe`, mixes a fresh per-session
+/// random `local_salt` to prevent nonce reuse on restarts, derives per-message keys in O(1)
+/// (supporting arbitrary message indices and late joiners without underflow), detects replays
+/// by `event_id` (preserving out-of-order and offline catch-up messages), retains up to
+/// `MAX_ARCHIVED_EPOCHS` old epoch secrets + member lists, and verifies Ed25519 signatures
+/// (`open_event` / `open_event_in_dag`) before decrypting.
 pub linear struct GroupCipher {
     pub room_id: str,
     pub local_pub: [u8; 32],
@@ -574,19 +525,10 @@ pub linear struct GroupCipher {
     pub local_salt: [u8; 16],
     priv epoch_secret: Vec<u8>,
     priv archived_epochs: Vec<ArchivedEpoch>,
-    priv own_chain: bloodchat.crypto.SecretKey,
     priv own_index: u32,
     pub active_members: Vec<[u8; 32]>,
     pub revoked_members: Vec<[u8; 32]>,
-    priv peer_windows: Map<str, GroupReplayWindow>,
-}
-
-priv fn sender_win_key(epoch: u32, sender_pub: [u8; 32], sender_salt: [u8; 16]) -> str {
-    let out = std.bytes.Bytes.new()
-    push_u32_be(mut out, epoch)
-    out.push_bytes(sender_pub)
-    out.push_bytes(sender_salt)
-    encode_hex(out.view_of())
+    priv seen_event_ids: Map<str, bool>,
 }
 
 priv fn contains_member(list: Vec<[u8; 32]>, member: [u8; 32]) -> bool {
@@ -607,7 +549,6 @@ pub fn GroupCipher.init(
 ) -> GroupCipher needs { bloodchat.crypto.Crypto } fails { RoomError } {
     if !is_valid_room_id(room_id) { fail .InvalidPayload }
     let local_salt = fresh_group_salt()?
-    let own_chain = derive_sender_chain_key(room_id, epoch, local_pub, local_salt, epoch_secret)
     let sec_vec = std.bytes.Bytes.new()
     sec_vec.push_bytes(epoch_secret)
     for i in 0..32 { epoch_secret[i] = 0u8 }
@@ -619,11 +560,10 @@ pub fn GroupCipher.init(
         local_salt,
         epoch_secret: sec_vec.into_vec(),
         archived_epochs: [],
-        own_chain,
         own_index: 0,
         active_members: active_members.clone(),
         revoked_members: [],
-        peer_windows: Map.new<str, GroupReplayWindow>(),
+        seen_event_ids: Map.new<str, bool>(),
     }
 }
 
@@ -635,7 +575,7 @@ pub fn GroupCipher.is_active(cipher: GroupCipher, member: [u8; 32]) -> bool {
     contains_member(cipher.active_members, member) && !contains_member(cipher.revoked_members, member)
 }
 
-/// Adds a new member to `active_members` in-place without resetting the sender's chain key or index.
+/// Adds a new member to `active_members` in-place without resetting the sender's salt or index.
 pub fn GroupCipher.add_member(mut cipher: GroupCipher, member: [u8; 32]) fails { RoomError } {
     if cipher.is_revoked(member) { fail .MemberRevoked }
     if !contains_member(cipher.active_members, member) {
@@ -643,14 +583,17 @@ pub fn GroupCipher.add_member(mut cipher: GroupCipher, member: [u8; 32]) fails {
     }
 }
 
-/// Encrypts `plaintext` under the local sender's ratcheted chain key for the current epoch.
+/// Encrypts `plaintext` under the local sender's per-message key for the current epoch.
 pub fn GroupCipher.seal(
     mut cipher: GroupCipher,
     plaintext: [u8],
 ) -> SealedGroupMessage needs { bloodchat.crypto.Crypto } fails { RoomError } {
     if !cipher.is_active(cipher.local_pub) { fail .MemberRevoked }
     let idx = cipher.own_index
-    let msg_key = ratchet_step(mut cipher.own_chain, cipher.room_id, cipher.epoch, cipher.local_pub, idx)
+    let sec = [0u8; 32]
+    for i in 0..32 { sec[i] = cipher.epoch_secret[i] }
+    let msg_key = derive_msg_key(cipher.room_id, cipher.epoch, cipher.local_pub, cipher.local_salt, idx, sec)
+    for i in 0..32 { sec[i] = 0u8 }
     defer bloodchat.crypto.SecretKey.wipe(move msg_key)
 
     let nonce = sender_aead_nonce(cipher.epoch, idx)
@@ -668,14 +611,26 @@ pub fn GroupCipher.seal(
     }
 }
 
-priv fn GroupCipher.find_epoch_secret(cipher: GroupCipher, epoch: u32) -> Option<[u8; 32]> {
+priv fn GroupCipher.find_epoch_secret_for_member(
+    cipher: GroupCipher,
+    epoch: u32,
+    member: [u8; 32],
+) -> Option<[u8; 32]> fails { RoomError } {
     if epoch == cipher.epoch {
+        if cipher.is_revoked(member) { fail .MemberRevoked }
+        if !cipher.is_active(member) { fail .UnknownSender }
         let out = [0u8; 32]
         for i in 0..32 { out[i] = cipher.epoch_secret[i] }
         return .Some(out)
     }
+    if epoch > cipher.epoch {
+        fail .EpochMismatch
+    }
     for i in 0..cipher.archived_epochs.len() {
         if cipher.archived_epochs[i].epoch == epoch {
+            if !contains_member(cipher.archived_epochs[i].members, member) {
+                fail .UnknownSender
+            }
             let out = [0u8; 32]
             for j in 0..32 { out[j] = cipher.archived_epochs[i].epoch_secret[j] }
             return .Some(out)
@@ -684,73 +639,69 @@ priv fn GroupCipher.find_epoch_secret(cipher: GroupCipher, epoch: u32) -> Option
     .None
 }
 
-/// Private helper: opens a `SealedGroupMessage` ONLY AFTER the caller has verified the
-/// enclosing `RoomEvent`'s Ed25519 signature (`open_event`).
-priv fn GroupCipher.open_sealed(
+/// Private helper: opens a `RoomEvent` after verifying its signature, epoch membership,
+/// and `event_id`-based replay protection (O(1) key derivation, zero underflow).
+priv fn GroupCipher.open_verified_event(
     mut cipher: GroupCipher,
-    msg: SealedGroupMessage,
+    ev: RoomEvent,
+    allow_revoked_pre_epoch: bool,
 ) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { RoomError } {
-    if msg.epoch == cipher.epoch {
-        if cipher.is_revoked(msg.sender_pub) { fail .MemberRevoked }
-        if !cipher.is_active(msg.sender_pub) { fail .UnknownSender }
-    } else if msg.epoch > cipher.epoch {
+    if ev.room_id != cipher.room_id { fail .InvalidEvent }
+    verify_room_event(ev)?
+    if cipher.is_revoked(ev.author_pub) && !(allow_revoked_pre_epoch && ev.epoch < cipher.epoch) {
+        fail .MemberRevoked
+    }
+    let .Some(sec) = cipher.find_epoch_secret_for_member(ev.epoch, ev.author_pub)? else {
         fail .EpochMismatch
     }
-    let .Some(sec) = cipher.find_epoch_secret(msg.epoch) else { fail .EpochMismatch }
 
-    let key_str = sender_win_key(msg.epoch, msg.sender_pub, msg.sender_salt)
-    let win = match try cipher.peer_windows.get(key_str) {
-        .Ok(w) => w
-        .Err(_) => GroupReplayWindow { initialized: false, highest: 0, mask: 0 }
-    }
-    if !group_win_check(win, msg.msg_index) { fail .ReplayDetected }
-    if msg.msg_index > MAX_RATCHET_SKIP && (!win.initialized || msg.msg_index - win.highest > MAX_RATCHET_SKIP) {
-        fail .TooLarge
+    let eid_key = encode_hex(ev.event_id)
+    if (try cipher.seen_event_ids.get(eid_key)) is .Ok(_) {
+        for i in 0..32 { sec[i] = 0u8 }
+        fail .ReplayDetected
     }
 
-    let chain = derive_sender_chain_key(cipher.room_id, msg.epoch, msg.sender_pub, msg.sender_salt, sec)
+    let msg_key = derive_msg_key(cipher.room_id, ev.epoch, ev.author_pub, ev.sender_salt, ev.msg_index, sec)
     for i in 0..32 { sec[i] = 0u8 }
-    defer bloodchat.crypto.SecretKey.wipe(move chain)
-
-    let step: u32 = 0
-    while step < msg.msg_index {
-        let skipped = ratchet_step(mut chain, cipher.room_id, msg.epoch, msg.sender_pub, step)
-        bloodchat.crypto.SecretKey.wipe(move skipped)
-        step += 1
-    }
-    let msg_key = ratchet_step(mut chain, cipher.room_id, msg.epoch, msg.sender_pub, msg.msg_index)
     defer bloodchat.crypto.SecretKey.wipe(move msg_key)
 
-    let nonce = sender_aead_nonce(msg.epoch, msg.msg_index)
-    let aad = sender_aead_aad(cipher.room_id, msg.epoch, msg.sender_pub, msg.sender_salt, msg.msg_index)
-    let plain = bloodchat.crypto.Crypto.aead_open(msg_key, nonce, aad, msg.ciphertext) catch {
+    let nonce = sender_aead_nonce(ev.epoch, ev.msg_index)
+    let aad = sender_aead_aad(cipher.room_id, ev.epoch, ev.author_pub, ev.sender_salt, ev.msg_index)
+    let plain = bloodchat.crypto.Crypto.aead_open(msg_key, nonce, aad, ev.ciphertext) catch {
         _ => fail .AuthFailed
     }
-    cipher.peer_windows.insert(key_str, group_win_record(win, msg.msg_index))
+    cipher.seen_event_ids.insert(eid_key, true)
     plain
 }
 
-/// Verifies `ev`'s Ed25519 signature and room ID BEFORE decrypting with Sender Keys,
-/// preventing any member from forging or replay-poisoning another member's stream.
+/// Verifies `ev`'s Ed25519 signature, epoch membership, and `event_id` uniqueness BEFORE decrypting.
+/// Refuses any event from a revoked member (use `open_event_in_dag` for causal pre-revocation catch-up).
 pub fn GroupCipher.open_event(
     mut cipher: GroupCipher,
     ev: RoomEvent,
 ) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { RoomError } {
-    if ev.room_id != cipher.room_id { fail .InvalidEvent }
-    verify_room_event(ev)?
-    cipher.open_sealed(SealedGroupMessage {
-        epoch: ev.epoch,
-        sender_pub: ev.author_pub,
-        sender_salt: ev.sender_salt,
-        msg_index: ev.msg_index,
-        ciphertext: ev.ciphertext.clone(),
-    })?
+    cipher.open_verified_event(ev, false)?
+}
+
+/// Opens `ev` in the context of `dag`: permits a revoked member's pre-revocation event ONLY IF
+/// `dag` proves `ev` is a causal ancestor of that member's revocation event.
+pub fn GroupCipher.open_event_in_dag(
+    mut cipher: GroupCipher,
+    ev: RoomEvent,
+    dag: RoomDag,
+) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let allow_revoked = if cipher.is_revoked(ev.author_pub) && ev.epoch < cipher.epoch {
+        dag.is_pre_revocation_ancestor(ev.event_id, ev.author_pub)
+    } else {
+        false
+    }
+    cipher.open_verified_event(ev, allow_revoked)?
 }
 
 /// Immediately rotates the room's Sender Keys epoch upon revoking `revoked_member`:
-/// increments `epoch`, removes `revoked_member` from `active_members`, retains the previous
-/// epoch secret in a bounded archive for late pre-revocation catch-up, wipes old chain keys,
-/// generates a fresh `local_salt`, and installs `new_epoch_secret` for remaining active members only.
+/// increments `epoch`, removes `revoked_member` from `active_members`, archives the previous
+/// epoch secret + member list (bounded to `MAX_ARCHIVED_EPOCHS`), generates a fresh `local_salt`,
+/// and installs `new_epoch_secret` for remaining active members only.
 pub fn GroupCipher.rotate_on_revoke(
     move cipher: GroupCipher,
     revoked_member: [u8; 32],
@@ -763,14 +714,11 @@ pub fn GroupCipher.rotate_on_revoke(
         local_salt: _,
         epoch_secret,
         archived_epochs,
-        own_chain,
         own_index: _,
         active_members,
         revoked_members,
-        peer_windows,
+        seen_event_ids,
     } = cipher
-
-    bloodchat.crypto.SecretKey.wipe(move own_chain)
 
     let next_archived: Vec<ArchivedEpoch> = []
     let start_idx: u64 = if archived_epochs.len() >= MAX_ARCHIVED_EPOCHS {
@@ -784,12 +732,17 @@ pub fn GroupCipher.rotate_on_revoke(
             next_archived.push(ArchivedEpoch {
                 epoch: archived_epochs[i].epoch,
                 epoch_secret: archived_epochs[i].epoch_secret.clone(),
+                members: archived_epochs[i].members.clone(),
             })
         }
         archived_epochs[i].epoch_secret.zeroize()
         i += 1
     }
-    next_archived.push(ArchivedEpoch { epoch, epoch_secret })
+    next_archived.push(ArchivedEpoch {
+        epoch,
+        epoch_secret,
+        members: active_members.clone(),
+    })
 
     let next_active: Vec<[u8; 32]> = []
     for j in 0..active_members.len() {
@@ -810,7 +763,6 @@ pub fn GroupCipher.rotate_on_revoke(
             fail e
         }
     }
-    let new_own_chain = derive_sender_chain_key(room_id, next_epoch, local_pub, next_salt, new_epoch_secret)
     let sec_vec = std.bytes.Bytes.new()
     sec_vec.push_bytes(new_epoch_secret)
     for j in 0..32 { new_epoch_secret[j] = 0u8 }
@@ -822,11 +774,10 @@ pub fn GroupCipher.rotate_on_revoke(
         local_salt: next_salt,
         epoch_secret: sec_vec.into_vec(),
         archived_epochs: next_archived,
-        own_chain: new_own_chain,
         own_index: 0,
         active_members: next_active,
         revoked_members: next_revoked,
-        peer_windows,
+        seen_event_ids,
     }
 }
 
@@ -839,17 +790,15 @@ pub fn GroupCipher.wipe(move cipher: GroupCipher) {
         local_salt: _,
         epoch_secret,
         archived_epochs,
-        own_chain,
         own_index: _,
         active_members: _,
         revoked_members: _,
-        peer_windows: _,
+        seen_event_ids: _,
     } = cipher
     epoch_secret.zeroize()
     for i in 0..archived_epochs.len() {
         archived_epochs[i].epoch_secret.zeroize()
     }
-    bloodchat.crypto.SecretKey.wipe(move own_chain)
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,12 +1014,21 @@ pub fn decode_room_event(raw: [u8]) -> RoomEvent fails { RoomError } {
     }
 }
 
-/// Per-room append-only Merkle DAG with membership enforcement, bounded Lamport clocks,
-/// and deterministic topological ordering.
+pub struct RevocationRecord {
+    pub member: [u8; 32],
+    pub revoke_event_id: [u8; 32],
+    pub new_epoch: u32,
+}
+
+/// Per-room append-only Merkle DAG with ancestor-aware membership/revocation enforcement,
+/// arrival-order-independent parent-relative Lamport bounds, and deterministic topological ordering.
 pub struct RoomDag {
     pub room_id: str,
     pub events: Vec<RoomEvent>,
     pub allowed_members: Vec<[u8; 32]>,
+    pub historical_members: Vec<[u8; 32]>,
+    pub revoked_members: Vec<[u8; 32]>,
+    pub revocations: Vec<RevocationRecord>,
     pub max_lamport_ts: u64,
     priv seen: Map<str, u64>,
 }
@@ -1081,6 +1039,9 @@ pub fn RoomDag.new_with_members(room_id: str, members: Vec<[u8; 32]>) -> RoomDag
         room_id: room_id.clone(),
         events: [],
         allowed_members: members.clone(),
+        historical_members: members.clone(),
+        revoked_members: [],
+        revocations: [],
         max_lamport_ts: 0,
         seen: Map.new<str, u64>(),
     }
@@ -1090,13 +1051,26 @@ pub fn RoomDag.new(room_id: str) -> RoomDag fails { RoomError } {
     RoomDag.new_with_members(room_id, [])?
 }
 
-pub fn RoomDag.add_member(mut dag: RoomDag, member: [u8; 32]) {
+/// Adds a member to the room DAG (refusing previously revoked members, matching `GroupCipher`).
+pub fn RoomDag.add_member(mut dag: RoomDag, member: [u8; 32]) fails { RoomError } {
+    if contains_member(dag.revoked_members, member) { fail .MemberRevoked }
     if !contains_member(dag.allowed_members, member) {
         dag.allowed_members.push(member)
     }
+    if !contains_member(dag.historical_members, member) {
+        dag.historical_members.push(member)
+    }
 }
 
-pub fn RoomDag.revoke_member(mut dag: RoomDag, member: [u8; 32]) {
+/// Records a member revocation tied to `revoke_event_id` and `new_epoch`.
+/// Preserves `member` in `historical_members` so peers catching up after the revocation still
+/// converge on legitimate pre-revocation ancestor events while rejecting post-revocation posts.
+pub fn RoomDag.record_revocation(
+    mut dag: RoomDag,
+    member: [u8; 32],
+    revoke_event_id: [u8; 32],
+    new_epoch: u32,
+) {
     let next: Vec<[u8; 32]> = []
     for i in 0..dag.allowed_members.len() {
         if !eq_arr32(dag.allowed_members[i], member) {
@@ -1104,6 +1078,45 @@ pub fn RoomDag.revoke_member(mut dag: RoomDag, member: [u8; 32]) {
         }
     }
     dag.allowed_members = next
+    if !contains_member(dag.revoked_members, member) {
+        dag.revoked_members.push(member)
+    }
+    dag.revocations.push(RevocationRecord { member, revoke_event_id, new_epoch })
+}
+
+/// Returns true iff `ancestor_id` is reachable by walking parent links backward from `descendant_id`.
+pub fn RoomDag.is_ancestor(dag: RoomDag, ancestor_id: [u8; 32], descendant_id: [u8; 32]) -> bool {
+    if eq_arr32(ancestor_id, descendant_id) { return false }
+    let visited = Map.new<str, bool>()
+    let stack: Vec<[u8; 32]> = [descendant_id]
+    while !stack.is_empty() {
+        let .Ok(cur) = try stack.pop() else { break }
+        let ck = encode_hex(cur)
+        if (try visited.get(ck)) is .Ok(_) { continue }
+        visited.insert(ck.clone(), true)
+        if (try dag.seen.get(ck)) is .Ok(idx) {
+            let ev = dag.events[idx]
+            for i in 0..ev.parents.len() {
+                let p = ev.parents[i]
+                if eq_arr32(p, ancestor_id) { return true }
+                stack.push(p)
+            }
+        }
+    }
+    false
+}
+
+/// Returns true iff `event_id` is a causal ancestor of `member`'s revocation event in `dag`.
+pub fn RoomDag.is_pre_revocation_ancestor(dag: RoomDag, event_id: [u8; 32], member: [u8; 32]) -> bool {
+    for i in 0..dag.revocations.len() {
+        let r = dag.revocations[i]
+        if eq_arr32(r.member, member) {
+            if dag.is_ancestor(event_id, r.revoke_event_id) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 pub fn RoomDag.len(dag: RoomDag) -> u64 {
@@ -1115,15 +1128,42 @@ pub fn RoomDag.has_event(dag: RoomDag, event_id: [u8; 32]) -> bool {
     (try dag.seen.get(k)) is .Ok(_)
 }
 
-/// Verifies membership, bounded Lamport timestamp, content hash, and Ed25519 signature
-/// before inserting an event into the DAG (idempotent on duplicates).
+/// Verifies membership (ancestor-aware for revoked members), parent-relative Lamport bounds,
+/// content hash, and Ed25519 signature before inserting an event into the DAG.
 pub fn RoomDag.insert(mut dag: RoomDag, move ev: RoomEvent) -> bool needs { bloodchat.crypto.Crypto } fails { RoomError } {
     if ev.room_id != dag.room_id { fail .InvalidEvent }
-    if !contains_member(dag.allowed_members, ev.author_pub) { fail .UnknownSender }
-    if ev.lamport_ts == 0u64 { fail .InvalidEvent }
-    if ev.lamport_ts > dag.max_lamport_ts && (ev.lamport_ts - dag.max_lamport_ts) > MAX_LAMPORT_JUMP {
+    if !contains_member(dag.historical_members, ev.author_pub) { fail .UnknownSender }
+    // If author was revoked, accept ONLY pre-revocation events that are causal ancestors of the
+    // revocation event (so peers catching up after revocation converge identically, while a
+    // revoked member cannot post new old-epoch events!).
+    for i in 0..dag.revocations.len() {
+        let r = dag.revocations[i]
+        if eq_arr32(r.member, ev.author_pub) {
+            if ev.epoch >= r.new_epoch { fail .MemberRevoked }
+            if dag.has_event(r.revoke_event_id) && !dag.is_ancestor(ev.event_id, r.revoke_event_id) {
+                fail .MemberRevoked
+            }
+        }
+    }
+
+    // Arrival-order-independent Lamport timestamp check (bound relative to event's own parents).
+    if ev.lamport_ts == 0u64 || ev.lamport_ts == 0xFFFFFFFFFFFFFFFFu64 { fail .InvalidEvent }
+    let parent_max: u64 = 0
+    let all_parents_known = true
+    for i in 0..ev.parents.len() {
+        let pk = encode_hex(ev.parents[i])
+        if (try dag.seen.get(pk)) is .Ok(pidx) {
+            if dag.events[pidx].lamport_ts > parent_max {
+                parent_max = dag.events[pidx].lamport_ts
+            }
+        } else {
+            all_parents_known = false
+        }
+    }
+    if all_parents_known && ev.lamport_ts > parent_max && (ev.lamport_ts - parent_max) > MAX_LAMPORT_JUMP {
         fail .InvalidEvent
     }
+
     verify_room_event(ev)?
     let k = encode_hex(ev.event_id)
     if (try dag.seen.get(k)) is .Ok(_) {
@@ -1155,6 +1195,20 @@ pub fn RoomDag.heads(dag: RoomDag) -> Vec<[u8; 32]> {
         }
     }
     sort_parents_canonical(out)
+}
+
+/// Returns up to `MAX_PARENTS` (16) canonical frontier heads for creating a new event,
+/// preventing `TooLarge` errors in busy rooms with more than 16 concurrent open heads.
+pub fn RoomDag.select_parents(dag: RoomDag) -> Vec<[u8; 32]> {
+    let all_heads = dag.heads()
+    if all_heads.len() <= MAX_PARENTS {
+        return all_heads
+    }
+    let out: Vec<[u8; 32]> = []
+    for i in 0..MAX_PARENTS {
+        out.push(all_heads[i])
+    }
+    out
 }
 
 /// Returns the next Lamport timestamp (overflow-safe `1 + max_lamport_ts`).
