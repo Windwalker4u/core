@@ -362,6 +362,7 @@ pub struct MediaExtension {
     pub jitter: AdaptiveJitterBuffer,
     pub now_ms: u32,
     pub control_events: u64,
+    pub slot_owners: Map<u16, bloodchat.core.NodeId>,
     pub peer_salts: Map<u16, [u8; 16]>,
 }
 
@@ -382,30 +383,50 @@ pub fn MediaExtension.new(profile: MediaTransportProfile) -> MediaExtension {
         jitter: AdaptiveJitterBuffer.for_profile(profile),
         now_ms: 0,
         control_events: 0,
+        slot_owners: Map.new<u16, bloodchat.core.NodeId>(),
         peer_salts: Map.new<u16, [u8; 16]>(),
     }
 }
 
-pub fn MediaExtension.apply_control(mut ext: MediaExtension, msg: MediaControlMessage) {
-    ext.control_events += 1
+/// Binds a media `sender_slot` to its authenticated `owner` NodeId so no other peer can
+/// overwrite that slot's `SessionSalt`.
+pub fn MediaExtension.register_slot_owner(mut ext: MediaExtension, slot: u16, owner: bloodchat.core.NodeId) {
+    ext.slot_owners.insert(slot, owner)
+}
+
+pub fn MediaExtension.apply_control(mut ext: MediaExtension, sender: bloodchat.core.NodeId, msg: MediaControlMessage) -> bool {
     match msg {
         .CodecNegotiate { audio_codec, video_codec, sample_rate_hz, max_bitrate_kbps } => {
+            ext.control_events += 1
             ext.audio_codec = audio_codec.clone()
             ext.video_codec = if ext.profile == .I2pRelayVoice { "none" } else { video_codec.clone() }
             ext.sample_rate_hz = sample_rate_hz
             ext.max_bitrate_kbps = max_bitrate_kbps
+            true
         }
         .SetMute { audio_muted, video_muted } => {
+            ext.control_events += 1
             ext.audio_muted = audio_muted
             ext.video_muted = if ext.profile == .I2pRelayVoice { true } else { video_muted }
+            true
         }
-        .KeyRotate { new_epoch, revoked_slot: _ } => {
+        .KeyRotate { new_epoch, revoked_slot } => {
+            ext.control_events += 1
             if new_epoch > ext.active_epoch {
                 ext.active_epoch = new_epoch
+                let _ = ext.slot_owners.remove(revoked_slot)
+                let _ = ext.peer_salts.remove(revoked_slot)
             }
+            true
         }
-        .SessionSalt { sender_slot, epoch: _, session_salt } => {
+        .SessionSalt { sender_slot, epoch, session_salt } => {
+            // Accept SessionSalt ONLY for the active epoch and ONLY from the peer owning `sender_slot`.
+            if epoch != ext.active_epoch { return false }
+            let .Ok(owner) = try ext.slot_owners.get(sender_slot) else { return false }
+            if !std.bytes.eq(owner.bytes, sender.bytes) { return false }
+            ext.control_events += 1
             ext.peer_salts.insert(sender_slot, session_salt)
+            true
         }
     }
 }
@@ -415,9 +436,9 @@ impl bloodchat.core.Extension for MediaExtension {
     fn on_peer_connected(mut _ext: Self, _peer: bloodchat.core.NodeId) {}
     fn on_stream_open(mut _ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId) {}
 
-    fn on_stream_data(mut ext: Self, _peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, data: [u8]) {
+    fn on_stream_data(mut ext: Self, peer: bloodchat.core.NodeId, _stream_id: bloodchat.core.StreamId, data: [u8]) {
         if (try decode_control(data)) is .Ok(msg) {
-            ext.apply_control(msg)
+            let _ = ext.apply_control(peer, msg)
         }
     }
 

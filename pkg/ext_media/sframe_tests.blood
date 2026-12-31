@@ -90,6 +90,18 @@ test "SFrame derives unique per-session keys/nonces, accepts out-of-order frames
             // Wrong metadata AAD fails AEAD auth
             let f3 = alice.seal("opus-frame-3", "audio/opus")?
             assert (try bob.open_from_peer(1, epoch1_secret, alice_salt1, f3, "video/av1")) is .Err(.AuthFailed)
+
+            // Same-epoch rejoin test: Alice restarts in epoch 1 with a new session salt and ctr=0.
+            // Bob MUST immediately accept Alice's new session frames at ctr=0 (no silence gap!)
+            // and MUST permanently refuse any replayed frame from Alice's retired first session.
+            let alice_rejoin = SFrameSession.new("media-room", 1, 1, epoch1_secret)?
+            defer SFrameSession.wipe(move alice_rejoin)
+            let rejoin_salt = alice_rejoin.local_session_salt
+            let fr0 = alice_rejoin.seal("rejoined-frame-0", "audio/opus")?
+            let (hr0, pr0) = bob.open_from_peer(1, epoch1_secret, rejoin_salt, fr0, "audio/opus")?
+            assert hr0.ctr == 0 && std.bytes.eq(pr0, "rejoined-frame-0")
+            // Replaying f3 (from retired session 1, even though ctr=3 was never opened!) MUST fail ReplayDetected
+            assert (try bob.open_from_peer(1, epoch1_secret, alice_salt1, f3, "audio/opus")) is .Err(.ReplayDetected)
         }
         if open_res is .Err(e) {
             SFrameSession.wipe(move alice)

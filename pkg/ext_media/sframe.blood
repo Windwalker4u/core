@@ -302,10 +302,29 @@ priv fn fresh_session_salt() -> [u8; 16] needs { bloodchat.crypto.Crypto } fails
     out
 }
 
+priv fn hex_nibble_sf(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn kid_salt_key(kid: u64, salt: [u8; 16]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(kid)
+    out.push_bytes(salt)
+    let raw = out.view_of()
+    let hex = std.bytes.Bytes.with_capacity(raw.len * 2)
+    for i in 0..raw.len {
+        let b = raw[i]
+        hex.push_byte(hex_nibble_sf((b >> 4) & 0x0Fu8))
+        hex.push_byte(hex_nibble_sf(b & 0x0Fu8))
+    }
+    hex.to_str() catch { std.Malformed { .. } => "0" }
+}
+
 /// Epoch-aware SFrame receiver/sender session tied to a room's PQ `GroupCipher` epoch.
 /// Generates a fresh 16-byte `local_session_salt` per session/rotation to prevent nonce reuse
-/// across restarts or rejoins in the same epoch, rejects revoked epochs, and uses a 64-frame
-/// sliding replay window so out-of-order datagrams decrypt cleanly once.
+/// across restarts or rejoins in the same epoch, rejects revoked epochs, tracks retired salts
+/// so replaced sessions can never be replayed, and uses a per-(KID, salt) 64-frame sliding
+/// replay window so out-of-order datagrams and immediate rejoins both work cleanly.
 pub linear struct SFrameSession {
     pub room_id: str,
     pub active_epoch: u32,
@@ -313,6 +332,8 @@ pub linear struct SFrameSession {
     pub local_session_salt: [u8; 16],
     priv local_key: SFrameKey,
     priv revoked_epochs: Vec<u32>,
+    priv active_salt_by_kid: Map<u64, [u8; 16]>,
+    priv retired_salts: Map<str, bool>,
     priv replay_by_kid: Map<u64, SFrameReplayWindow>,
 }
 
@@ -331,6 +352,8 @@ pub fn SFrameSession.new(
         local_session_salt,
         local_key,
         revoked_epochs: [],
+        active_salt_by_kid: Map.new<u64, [u8; 16]>(),
+        retired_salts: Map.new<str, bool>(),
         replay_by_kid: Map.new<u64, SFrameReplayWindow>(),
     }
 }
@@ -370,9 +393,29 @@ pub fn SFrameSession.open_from_peer(
     let expected_kid = make_sframe_kid(sess.active_epoch, peer_slot)
     if hdr.kid != expected_kid { fail .UnknownKeyId }
 
-    let win = match try sess.replay_by_kid.get(hdr.kid) {
-        .Ok(w) => w
-        .Err(_) => SFrameReplayWindow { initialized: false, highest: 0, mask: 0 }
+    // Reject any salt that was previously retired by a newer session for this KID.
+    let incoming_salt_key = kid_salt_key(hdr.kid, peer_session_salt)
+    if (try sess.retired_salts.get(incoming_salt_key)) is .Ok(_) {
+        fail .ReplayDetected
+    }
+
+    // Determine whether this is the current active salt or a fresh rejoin salt.
+    let prev_salt_opt: Option<[u8; 16]> = match try sess.active_salt_by_kid.get(hdr.kid) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+    let salt_changed = match prev_salt_opt {
+        .Some(prev) => !std.bytes.eq(prev, peer_session_salt)
+        .None => false
+    }
+
+    let win = if salt_changed {
+        SFrameReplayWindow { initialized: false, highest: 0, mask: 0 }
+    } else {
+        match try sess.replay_by_kid.get(hdr.kid) {
+            .Ok(w) => w
+            .Err(_) => SFrameReplayWindow { initialized: false, highest: 0, mask: 0 }
+        }
     }
     if !replay_window_check(win, hdr.ctr) {
         fail .ReplayDetected
@@ -388,7 +431,13 @@ pub fn SFrameSession.open_from_peer(
     defer SFrameKey.wipe(move peer_key)
 
     let (verified_hdr, plain) = peer_key.open_frame(frame, metadata)?
-    // Update replay window ONLY AFTER AEAD authentication succeeds.
+    // Update salt state and replay window ONLY AFTER AEAD authentication succeeds.
+    if salt_changed {
+        if prev_salt_opt is .Some(old_salt) {
+            sess.retired_salts.insert(kid_salt_key(verified_hdr.kid, old_salt), true)
+        }
+    }
+    sess.active_salt_by_kid.insert(verified_hdr.kid, peer_session_salt)
     sess.replay_by_kid.insert(verified_hdr.kid, replay_window_record(win, verified_hdr.ctr))
     (verified_hdr, plain)
 }
@@ -407,6 +456,8 @@ pub fn SFrameSession.rotate_epoch(
         local_session_salt: _,
         local_key,
         revoked_epochs,
+        active_salt_by_kid: _,
+        retired_salts: _,
         replay_by_kid: _,
     } = sess
     SFrameKey.wipe(move local_key)
@@ -421,6 +472,8 @@ pub fn SFrameSession.rotate_epoch(
         local_session_salt: next_salt,
         local_key: next_key,
         revoked_epochs: next_revoked,
+        active_salt_by_kid: Map.new<u64, [u8; 16]>(),
+        retired_salts: Map.new<str, bool>(),
         replay_by_kid: Map.new<u64, SFrameReplayWindow>(),
     }
 }
@@ -433,6 +486,8 @@ pub fn SFrameSession.wipe(move sess: SFrameSession) {
         local_session_salt: _,
         local_key,
         revoked_epochs: _,
+        active_salt_by_kid: _,
+        retired_salts: _,
         replay_by_kid: _,
     } = sess
     SFrameKey.wipe(move local_key)

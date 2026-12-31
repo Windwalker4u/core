@@ -78,11 +78,21 @@ test "ext-media handles DirectLanHd (<100ms) and I2pRelayVoice fallback without 
         i2p_ext.on_tick(710000000)
         i2p_ext.on_datagram(node, dgrams[3])
 
-        // Share Alice's per-session salt over the reliable control stream first
+        // Register Alice as owner of slot 1 and share her per-session salt over the control stream
         let sid = bloodchat.core.StreamId { value: 1 }
+        let mallory = bloodchat.core.NodeId { bytes: [9u8; 32] }
+        i2p_ext.register_slot_owner(1, node)
         let c0 = encode_control(.SessionSalt { sender_slot: 1, epoch: 1, session_salt: alice.local_session_salt })?
         i2p_ext.on_stream_data(node, sid, c0)
+
+        // Mallory trying to overwrite Alice's slot 1 salt (or sending wrong epoch) MUST be rejected!
+        let bad_salt = encode_control(.SessionSalt { sender_slot: 1, epoch: 1, session_salt: [0xEEu8; 16] })?
+        i2p_ext.on_stream_data(mallory, sid, bad_salt)
+        let wrong_epoch_salt = encode_control(.SessionSalt { sender_slot: 1, epoch: 99, session_salt: [0xDDu8; 16] })?
+        i2p_ext.on_stream_data(node, sid, wrong_epoch_salt)
+
         let .Ok(alice_salt) = try i2p_ext.peer_salts.get(1) else { assert false; return }
+        assert std.bytes.eq(alice_salt, alice.local_session_salt)
 
         // Decrypt in out-of-order arrival (p3 popped/opened or p0, p2, p3 — verify p3 BEFORE p2!)
         assert i2p_ext.jitter.buffered_len() == 3
