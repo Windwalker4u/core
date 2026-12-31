@@ -478,6 +478,63 @@ pub fn SFrameSession.rotate_epoch(
     }
 }
 
+/// Creates an `SFrameSession` directly from a room's `bloodchat.ext_rooms.GroupCipher`,
+/// deriving the canonical `sender_slot` from `cipher.active_members` and refusing revoked members.
+pub fn SFrameSession.from_group_cipher(
+    cipher: bloodchat.ext_rooms.GroupCipher,
+    group_epoch_secret: [u8; 32],
+) -> SFrameSession needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    let .Some(slot) = member_slot_in_group(cipher, cipher.local_pub) else {
+        fail .RevokedEpoch
+    }
+    SFrameSession.new(cipher.room_id, cipher.epoch, slot, group_epoch_secret)?
+}
+
+/// Rotates an `SFrameSession` directly from an updated `bloodchat.ext_rooms.GroupCipher` after
+/// a room join or revocation, wiping the old epoch key, generating a fresh `local_session_salt`,
+/// and adopting the member's canonical slot in the new epoch.
+pub fn SFrameSession.rotate_from_group_cipher(
+    move sess: SFrameSession,
+    cipher: bloodchat.ext_rooms.GroupCipher,
+    new_group_epoch_secret: [u8; 32],
+) -> SFrameSession needs { bloodchat.crypto.Crypto } fails { SFrameError } {
+    if cipher.room_id != sess.room_id || cipher.epoch <= sess.active_epoch {
+        SFrameSession.wipe(move sess)
+        fail .RevokedEpoch
+    }
+    let .Some(new_slot) = member_slot_in_group(cipher, cipher.local_pub) else {
+        SFrameSession.wipe(move sess)
+        fail .RevokedEpoch
+    }
+    let SFrameSession {
+        room_id,
+        active_epoch,
+        sender_slot: _,
+        local_session_salt: _,
+        local_key,
+        revoked_epochs,
+        active_salt_by_kid: _,
+        retired_salts: _,
+        replay_by_kid: _,
+    } = sess
+    SFrameKey.wipe(move local_key)
+    let next_salt = fresh_session_salt()?
+    let next_revoked = revoked_epochs.clone()
+    next_revoked.push(active_epoch)
+    let next_key = SFrameKey.derive_from_group(room_id, cipher.epoch, new_slot, new_group_epoch_secret, next_salt)
+    SFrameSession {
+        room_id,
+        active_epoch: cipher.epoch,
+        sender_slot: new_slot,
+        local_session_salt: next_salt,
+        local_key: next_key,
+        revoked_epochs: next_revoked,
+        active_salt_by_kid: Map.new<u64, [u8; 16]>(),
+        retired_salts: Map.new<str, bool>(),
+        replay_by_kid: Map.new<u64, SFrameReplayWindow>(),
+    }
+}
+
 pub fn SFrameSession.wipe(move sess: SFrameSession) {
     let SFrameSession {
         room_id: _,

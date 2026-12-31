@@ -378,8 +378,9 @@ priv fn node_id_key(id: bloodchat.core.NodeId) -> str {
 }
 
 /// Media extension (`bc/media/1`) managing reliable call-control state and unreliable datagram playout.
-/// Epoch transitions and slot revocations are driven authoritatively by `apply_local_epoch_rotation`
-/// (from the room's `GroupCipher`), never by unauthenticated peer `KeyRotate` hints.
+/// Epoch transitions and slot ownership are driven authoritatively by `sync_from_group_cipher`
+/// (connected directly to `bloodchat.ext_rooms.GroupCipher`) or `apply_local_epoch_rotation`,
+/// never by unauthenticated peer `KeyRotate` hints.
 pub struct MediaExtension {
     pub profile: MediaTransportProfile,
     pub active_epoch: u32,
@@ -390,7 +391,7 @@ pub struct MediaExtension {
     pub last_hint_epoch: u32,
     pub slot_owners: Map<u16, bloodchat.core.NodeId>,
     pub peer_salts: Map<u16, [u8; 16]>,
-    priv pending_next_epoch_salts: Map<u16, PendingEpochSalt>,
+    priv pending_next_epoch_salts: Map<str, PendingEpochSalt>,
     pub peer_states: Map<str, PeerMediaState>,
 }
 
@@ -405,9 +406,57 @@ pub fn MediaExtension.new(profile: MediaTransportProfile) -> MediaExtension {
         last_hint_epoch: 0,
         slot_owners: Map.new<u16, bloodchat.core.NodeId>(),
         peer_salts: Map.new<u16, [u8; 16]>(),
-        pending_next_epoch_salts: Map.new<u16, PendingEpochSalt>(),
+        pending_next_epoch_salts: Map.new<str, PendingEpochSalt>(),
         peer_states: Map.new<str, PeerMediaState>(),
     }
+}
+
+priv fn cmp_pubkey32(a: [u8; 32], b: [u8; 32]) -> i32 {
+    for i in 0..32 {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    0
+}
+
+/// Returns active members of `cipher` sorted canonically by 32-byte public key so every peer
+/// derives identical `u16` SFrame sender slots for a given epoch regardless of join order.
+priv fn sorted_active_members(cipher: bloodchat.ext_rooms.GroupCipher) -> Vec<[u8; 32]> {
+    let out: Vec<[u8; 32]> = []
+    for i in 0..cipher.active_members.len() {
+        let m = cipher.active_members[i]
+        if cipher.is_active(m) {
+            out.push(m)
+        }
+    }
+    let n = out.len()
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            if cmp_pubkey32(out[j], out[i]) < 0 {
+                let tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// Computes the canonical `u16` SFrame sender slot for `member_pub` in `cipher`'s active epoch.
+/// Returns `.None` if `member_pub` is revoked or not an active member.
+pub fn member_slot_in_group(cipher: bloodchat.ext_rooms.GroupCipher, member_pub: [u8; 32]) -> Option<u16> {
+    if !cipher.is_active(member_pub) { return .None }
+    let members = sorted_active_members(cipher)
+    for i in 0..members.len() {
+        if std.bytes.eq(members[i], member_pub) && i <= 0xFFFFu64 {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
 }
 
 priv fn default_peer_state(profile: MediaTransportProfile) -> PeerMediaState {
@@ -447,6 +496,58 @@ pub fn MediaExtension.register_slot_owner(mut ext: MediaExtension, slot: u16, ow
     ext.slot_owners.insert(slot, owner)
 }
 
+priv fn MediaExtension.is_active_slot_owner(ext: MediaExtension, peer: bloodchat.core.NodeId) -> bool {
+    let slots = ext.slot_owners.keys()
+    for i in 0..slots.len() {
+        if (try ext.slot_owners.get(slots[i])) is .Ok(owner) {
+            if std.bytes.eq(owner.bytes, peer.bytes) { return true }
+        }
+    }
+    false
+}
+
+priv fn MediaExtension.promote_pending_salts(mut ext: MediaExtension, new_epoch: u32) {
+    let active_slots = ext.slot_owners.keys()
+    for i in 0..active_slots.len() {
+        let slot = active_slots[i]
+        if (try ext.slot_owners.get(slot)) is .Ok(owner) {
+            let okey = node_id_key(owner)
+            if (try ext.pending_next_epoch_salts.get(okey)) is .Ok(pend) {
+                if pend.epoch == new_epoch {
+                    ext.peer_salts.insert(slot, pend.salt)
+                    let _ = ext.pending_next_epoch_salts.remove(okey)
+                }
+            }
+        }
+    }
+}
+
+/// Authoritatively synchronizes `active_epoch` and `slot_owners` directly from the room's
+/// `bloodchat.ext_rooms.GroupCipher`. Evicts revoked members, clears stale epoch salts on
+/// epoch advance, and promotes any early-arrived `pending_next_epoch_salts` matching the
+/// authenticated owner even if canonical slot indices shifted after a revocation or join.
+pub fn MediaExtension.sync_from_group_cipher(
+    mut ext: MediaExtension,
+    cipher: bloodchat.ext_rooms.GroupCipher,
+) -> bool {
+    if cipher.epoch < ext.active_epoch { return false }
+    let members = sorted_active_members(cipher)
+    let next_owners = Map.new<u16, bloodchat.core.NodeId>()
+    for i in 0..members.len() {
+        if i <= 0xFFFFu64 {
+            next_owners.insert(i.to_u16(), bloodchat.core.NodeId { bytes: members[i] })
+        }
+    }
+    let advanced = cipher.epoch > ext.active_epoch
+    ext.active_epoch = cipher.epoch
+    ext.slot_owners = next_owners
+    if advanced {
+        ext.peer_salts = Map.new<u16, [u8; 16]>()
+        ext.promote_pending_salts(cipher.epoch)
+    }
+    true
+}
+
 /// Authoritative local epoch rotation (driven from the room's `GroupCipher` after verified
 /// membership revocation). Evicts `revoked_slot`, advances `active_epoch`, and promotes any
 /// early-arrived `pending_next_epoch_salts` matching `new_epoch`.
@@ -457,21 +558,12 @@ pub fn MediaExtension.apply_local_epoch_rotation(
 ) -> bool {
     if new_epoch <= ext.active_epoch { return false }
     ext.active_epoch = new_epoch
+    if (try ext.slot_owners.get(revoked_slot)) is .Ok(rev_owner) {
+        let _ = ext.pending_next_epoch_salts.remove(node_id_key(rev_owner))
+    }
     let _ = ext.slot_owners.remove(revoked_slot)
     let _ = ext.peer_salts.remove(revoked_slot)
-    let _ = ext.pending_next_epoch_salts.remove(revoked_slot)
-
-    // Promote any early-arrived salts for `new_epoch` belonging to still-active slots.
-    let active_slots = ext.slot_owners.keys()
-    for i in 0..active_slots.len() {
-        let slot = active_slots[i]
-        if (try ext.pending_next_epoch_salts.get(slot)) is .Ok(pend) {
-            if pend.epoch == new_epoch {
-                ext.peer_salts.insert(slot, pend.salt)
-                let _ = ext.pending_next_epoch_salts.remove(slot)
-            }
-        }
-    }
+    ext.promote_pending_salts(new_epoch)
     true
 }
 
@@ -513,19 +605,21 @@ pub fn MediaExtension.apply_control(mut ext: MediaExtension, sender: bloodchat.c
             true
         }
         .SessionSalt { sender_slot, epoch, session_salt } => {
-            // Accept SessionSalt ONLY from the peer owning `sender_slot`.
-            let .Ok(owner) = try ext.slot_owners.get(sender_slot) else { return false }
-            if !std.bytes.eq(owner.bytes, sender.bytes) { return false }
             if epoch == ext.active_epoch {
+                // Accept active-epoch SessionSalt ONLY from the peer owning `sender_slot`.
+                let .Ok(owner) = try ext.slot_owners.get(sender_slot) else { return false }
+                if !std.bytes.eq(owner.bytes, sender.bytes) { return false }
                 ext.control_events += 1
                 ext.peer_salts.insert(sender_slot, session_salt)
                 return true
             }
             // Buffer an early-arriving salt for the immediate next epoch (active_epoch + 1)
-            // so rotation race conditions never drop a peer's new-epoch salt.
+            // from any currently active call participant (keyed by authenticated sender NodeId
+            // so it promotes cleanly even if canonical slot indices shift on rotation).
             if ext.active_epoch < 0xFFFFFFFFu32 && epoch == ext.active_epoch + 1 {
+                if !ext.is_active_slot_owner(sender) { return false }
                 ext.control_events += 1
-                ext.pending_next_epoch_salts.insert(sender_slot, PendingEpochSalt { epoch, salt: session_salt })
+                ext.pending_next_epoch_salts.insert(skey, PendingEpochSalt { epoch, salt: session_salt })
                 return true
             }
             false

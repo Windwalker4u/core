@@ -144,6 +144,158 @@ test "ext-media handles DirectLanHd (<100ms) and I2pRelayVoice fallback without 
     }
 }
 
+test "MediaExtension and SFrameSession sync epochs and slots directly from ext_rooms.GroupCipher" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let sa = [1u8; 32]
+        let sb = [2u8; 32]
+        let sc = [3u8; 32]
+        let ka = bloodchat.crypto.SecretKey.take(mut sa)
+        defer bloodchat.crypto.SecretKey.wipe(move ka)
+        let kb = bloodchat.crypto.SecretKey.take(mut sb)
+        defer bloodchat.crypto.SecretKey.wipe(move kb)
+        let kc = bloodchat.crypto.SecretKey.take(mut sc)
+        defer bloodchat.crypto.SecretKey.wipe(move kc)
+
+        let pub_a = bloodchat.crypto.Crypto.sign_public(ka)
+        let pub_b = bloodchat.crypto.Crypto.sign_public(kb)
+        let pub_c = bloodchat.crypto.Crypto.sign_public(kc)
+        let node_a = bloodchat.core.NodeId { bytes: pub_a }
+        let node_c = bloodchat.core.NodeId { bytes: pub_c }
+        let sid = bloodchat.core.StreamId { value: 7 }
+
+        let sec1 = [0x11u8; 32]
+        let sec1_a = sec1
+        let sec1_b = sec1
+        let sec1_c = sec1
+        let gc_a1 = bloodchat.ext_rooms.GroupCipher.init("call-room", pub_a, 1, mut sec1_a, [pub_a, pub_b, pub_c])?
+        let gc_b1 = bloodchat.ext_rooms.GroupCipher.init("call-room", pub_b, 1, mut sec1_b, [pub_a, pub_b, pub_c]) catch {
+            e => { bloodchat.ext_rooms.GroupCipher.wipe(move gc_a1); fail e }
+        }
+        let gc_c1 = bloodchat.ext_rooms.GroupCipher.init("call-room", pub_c, 1, mut sec1_c, [pub_a, pub_b, pub_c]) catch {
+            e => {
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b1)
+                fail e
+            }
+        }
+        defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_c1)
+
+        let bob_ext = MediaExtension.new(.DirectLanHd)
+        assert bob_ext.sync_from_group_cipher(gc_b1)
+        let .Some(slot_a1) = member_slot_in_group(gc_a1, pub_a) else { assert false; return }
+        let .Some(slot_c1) = member_slot_in_group(gc_c1, pub_c) else { assert false; return }
+
+        let sf_a1 = SFrameSession.from_group_cipher(gc_a1, sec1) catch {
+            e => {
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b1)
+                fail e
+            }
+        }
+        let sf_b1 = SFrameSession.from_group_cipher(gc_b1, sec1) catch {
+            e => {
+                SFrameSession.wipe(move sf_a1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b1)
+                fail e
+            }
+        }
+        let sf_c1 = SFrameSession.from_group_cipher(gc_c1, sec1) catch {
+            e => {
+                SFrameSession.wipe(move sf_a1)
+                SFrameSession.wipe(move sf_b1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b1)
+                fail e
+            }
+        }
+        defer SFrameSession.wipe(move sf_c1)
+
+        let e1_res: Option<Vec<u8>> = try {
+            // Alice publishes her epoch-1 salt on the reliable control stream; Bob opens her frame
+            let c_salt_a1 = encode_control(.SessionSalt {
+                sender_slot: slot_a1,
+                epoch: 1,
+                session_salt: sf_a1.local_session_salt,
+            })?
+            bob_ext.on_stream_data(node_a, sid, c_salt_a1)
+            let f_a1 = sf_a1.seal("hello-epoch1", "audio/opus")?
+            let .Ok(got_a1_salt) = try bob_ext.peer_salts.get(slot_a1) else { assert false; fail MediaError.InvalidControl }
+            let (_, plain_a1) = sf_b1.open_from_peer(slot_a1, sec1, got_a1_salt, f_a1, "audio/opus")?
+            assert std.bytes.eq(plain_a1, "hello-epoch1")
+
+            // Carol sends a forged KeyRotate -> ignored (epoch and slots stay driven by GroupCipher)
+            bob_ext.on_stream_data(node_c, sid, encode_control(.KeyRotate { new_epoch: 999, revoked_slot: slot_a1 })?)
+            assert bob_ext.active_epoch == 1
+            sf_c1.seal("carol-old-epoch", "audio/opus")?
+        }
+        let .Some(carol_e1_frame) = e1_res else {
+            SFrameSession.wipe(move sf_a1)
+            SFrameSession.wipe(move sf_b1)
+            bloodchat.ext_rooms.GroupCipher.wipe(move gc_a1)
+            bloodchat.ext_rooms.GroupCipher.wipe(move gc_b1)
+            assert false
+            return
+        }
+
+        // Revoke Carol via real GroupCipher.rotate_on_revoke -> epoch 2!
+        let sec2 = [0x22u8; 32]
+        let sec2_a = sec2
+        let sec2_b = sec2
+        let gc_a2 = bloodchat.ext_rooms.GroupCipher.rotate_on_revoke(move gc_a1, pub_c, mut sec2_a) catch {
+            e => {
+                SFrameSession.wipe(move sf_a1)
+                SFrameSession.wipe(move sf_b1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b1)
+                fail e
+            }
+        }
+        defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+        let gc_b2 = bloodchat.ext_rooms.GroupCipher.rotate_on_revoke(move gc_b1, pub_c, mut sec2_b) catch {
+            e => {
+                SFrameSession.wipe(move sf_a1)
+                SFrameSession.wipe(move sf_b1)
+                fail e
+            }
+        }
+        defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
+
+        // Alice rotates first and sends her epoch-2 SessionSalt BEFORE Bob rotates
+        let sf_a2 = SFrameSession.rotate_from_group_cipher(move sf_a1, gc_a2, sec2) catch {
+            e => { SFrameSession.wipe(move sf_b1); fail e }
+        }
+        defer SFrameSession.wipe(move sf_a2)
+        let .Some(slot_a2) = member_slot_in_group(gc_a2, pub_a) else { assert false; SFrameSession.wipe(move sf_b1); return }
+        let c_salt_a2 = encode_control(.SessionSalt {
+            sender_slot: slot_a2,
+            epoch: 2,
+            session_salt: sf_a2.local_session_salt,
+        }) catch {
+            e => { SFrameSession.wipe(move sf_b1); fail e }
+        }
+        bob_ext.on_stream_data(node_a, sid, c_salt_a2)
+
+        // Now Bob rotates directly from gc_b2: Carol is evicted and Alice's early epoch-2 salt promotes cleanly!
+        assert bob_ext.sync_from_group_cipher(gc_b2)
+        assert bob_ext.active_epoch == 2
+        assert member_slot_in_group(gc_b2, pub_c) is .None
+        let sf_b2 = SFrameSession.rotate_from_group_cipher(move sf_b1, gc_b2, sec2)?
+        defer SFrameSession.wipe(move sf_b2)
+
+        let .Ok(promoted_a2_salt) = try bob_ext.peer_salts.get(slot_a2) else { assert false; return }
+        assert std.bytes.eq(promoted_a2_salt, sf_a2.local_session_salt)
+        let f_a2 = sf_a2.seal("hello-epoch2-after-revoke", "audio/opus")?
+        let (_, plain_a2) = sf_b2.open_from_peer(slot_a2, sec2, promoted_a2_salt, f_a2, "audio/opus")?
+        assert std.bytes.eq(plain_a2, "hello-epoch2-after-revoke")
+
+        // Revoked Carol's epoch-1 frame is refused with RevokedEpoch
+        assert (try sf_b2.open_from_peer(slot_c1, sec2, sf_c1.local_session_salt, carol_e1_frame, "audio/opus")) is .Err(.RevokedEpoch)
+    }
+}
+
 test "media packet and control decoders fuzzing with std.Tape never panic" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let len = t.pick(256)
