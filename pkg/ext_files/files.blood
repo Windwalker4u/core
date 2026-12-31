@@ -97,13 +97,23 @@ pub fn compute_root_hash(chunk_hashes: Vec<[u8; 32]>, total_size: u64) -> [u8; 3
     blake2b_256(out.view_of())?
 }
 
+priv fn is_safe_file_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_FILE_NAME_LEN { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '/' || c == '\\' || c == 0u8 { return false }
+        if c == '.' && i + 1 < name.len() && name.byte(i + 1) == '.' { return false }
+    }
+    true
+}
+
 /// Builds a `FileManifest` for `data` using `chunk_size` (defaults to `DEFAULT_I2P_CHUNK_SIZE` when 0).
 pub fn build_manifest(
     file_name: str,
     data: [u8],
     chunk_size: u32,
 ) -> FileManifest needs { bloodchat.crypto.Crypto } fails { FileError } {
-    if file_name.is_empty() || file_name.len() > MAX_FILE_NAME_LEN { fail .InvalidManifest }
+    if !is_safe_file_name(file_name) { fail .InvalidManifest }
     let cs = if chunk_size == 0 { DEFAULT_I2P_CHUNK_SIZE } else { chunk_size }
     if cs > MAX_CHUNK_SIZE { fail .TooLarge }
 
@@ -138,7 +148,7 @@ pub fn build_manifest(
 }
 
 pub fn verify_manifest(manifest: FileManifest) needs { bloodchat.crypto.Crypto } fails { FileError } {
-    if manifest.file_name.is_empty() || manifest.file_name.len() > MAX_FILE_NAME_LEN { fail .InvalidManifest }
+    if !is_safe_file_name(manifest.file_name) { fail .InvalidManifest }
     if manifest.chunk_size == 0 || manifest.chunk_size > MAX_CHUNK_SIZE { fail .InvalidManifest }
     if manifest.chunk_hashes.is_empty() || manifest.chunk_hashes.len() > MAX_CHUNKS.to_u64() { fail .InvalidManifest }
     let expected = compute_root_hash(manifest.chunk_hashes, manifest.total_size)?
@@ -177,6 +187,7 @@ pub fn decode_manifest(raw: [u8]) -> FileManifest fails { FileError } {
     let file_name = std.text.from_utf8_slice(raw[23..(23 + nlen)]) catch {
         std.Malformed { .. } => fail .InvalidManifest
     }
+    if !is_safe_file_name(file_name) { fail .InvalidManifest }
     let pos = 23 + nlen
     let total_size = read_u64_be(raw, pos)?
     pos += 8
@@ -250,6 +261,11 @@ pub fn encrypt_chunk(
         data.len
     }
     if start > data.len { fail .OutOfRange }
+
+    // Verify chunk content matches the manifest's BLAKE2b-256 hash BEFORE encrypting so a
+    // modified file on disk can never reuse the same (key, nonce) on different plaintext!
+    let actual_hash = blake2b_256(data[start..end])?
+    if !std.bytes.eq(actual_hash, manifest.chunk_hashes[idx]) { fail .HashMismatch }
 
     let nonce = chunk_nonce(manifest.transfer_id, index)
     let aad = chunk_aad(manifest.root_hash, index)

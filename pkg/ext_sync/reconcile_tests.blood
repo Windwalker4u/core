@@ -8,22 +8,20 @@ test "Bloom and Merkle prefix set reconciliation catches up 1200 missed encrypte
         let local = ReconcileSet.new()
         let remote = ReconcileSet.new()
 
-        // 200 shared events already stored on both peers
+        // 200 shared events already stored on both peers (content-addressed by BLAKE2s(ciphertext))
         let i: u64 = 0
         while i < 200 {
-            let id = bloodchat.crypto.Crypto.blake2s("shared-ev-${i}")
             let ct = std.bytes.of_str("encrypted-shared-payload-${i}")
-            let _ = local.insert(EncryptedRecord { id, ciphertext: ct.clone() })
-            let _ = remote.insert(EncryptedRecord { id, ciphertext: ct })
+            let _ = local.insert_ciphertext(ct)
+            let _ = remote.insert_ciphertext(ct)
             i += 1
         }
 
         // 1,200 missed encrypted events present only on the remote sync peer
         let j: u64 = 0
         while j < 1200 {
-            let id = bloodchat.crypto.Crypto.blake2s("missed-ev-${j}")
             let ct = std.bytes.of_str("encrypted-missed-payload-${j}")
-            let _ = remote.insert(EncryptedRecord { id, ciphertext: ct })
+            let _ = remote.insert_ciphertext(ct)
             j += 1
         }
 
@@ -34,12 +32,13 @@ test "Bloom and Merkle prefix set reconciliation catches up 1200 missed encrypte
         assert stats.round_trips >= 1 && stats.round_trips <= 2
         assert stats.events_sent == 1200
         assert stats.duplicate_events_sent == 0
+        assert stats.rejected_corrupt == 0
         assert local.len() == 1400
 
         // Verify every single missed event is now stored locally
         let k: u64 = 0
         while k < 1200 {
-            let id = bloodchat.crypto.Crypto.blake2s("missed-ev-${k}")
+            let id = content_record_id(std.bytes.of_str("encrypted-missed-payload-${k}"))
             assert local.contains(id)
             k += 1
         }
@@ -50,25 +49,56 @@ test "Bloom and Merkle prefix set reconciliation catches up 1200 missed encrypte
         assert stats2.events_sent == 0
         assert stats2.duplicate_events_sent == 0
 
-        // Digest wire round trip
+        // Malicious peer sending garbage under a real event's ID is rejected and NEVER stored!
+        let victim_id = content_record_id("real-unseen-event")
+        let poisoned_reply = ReconcileStep1Reply {
+            events: [EncryptedRecord { id: victim_id, ciphertext: std.bytes.of_str("garbage-bytes") }],
+            remote_bucket_hashes: local.build_digest().bucket_hashes,
+        }
+        let (_, rejected) = local.apply_step1_and_build_step2(poisoned_reply)
+        assert rejected == 1
+        assert !local.contains(victim_id)
+
+        // Full wire round trips for all 4 reconciliation messages
         let d = local.build_digest()
-        let wire = encode_reconcile_digest(d)?
-        let parsed = decode_reconcile_digest(wire)?
-        assert parsed.local_count == 1400
-        assert parsed.bucket_hashes.len() == RECONCILE_BUCKETS
-        assert parsed.bloom.might_contain(bloodchat.crypto.Crypto.blake2s("missed-ev-999"))
+        let wire_d = encode_reconcile_digest(d)?
+        let parsed_d = decode_reconcile_digest(wire_d)?
+        assert parsed_d.local_count == 1400
+        assert parsed_d.bucket_hashes.len() == RECONCILE_BUCKETS
+
+        let r1 = remote.respond_step1(parsed_d)
+        let wire_r1 = encode_step1_reply(r1)?
+        let parsed_r1 = decode_step1_reply(wire_r1)?
+        assert parsed_r1.remote_bucket_hashes.len() == RECONCILE_BUCKETS
+
+        let req2 = ReconcileStep2Request { buckets: [BucketKnownIds { bucket: 3u8, known_ids: [victim_id] }] }
+        let wire_req2 = encode_step2_request(req2)?
+        let parsed_req2 = decode_step2_request(wire_req2)?
+        assert parsed_req2.buckets.len() == 1 && parsed_req2.buckets[0].bucket == 3u8
+
+        let r2 = ReconcileStep2Reply { events: [EncryptedRecord { id: victim_id, ciphertext: std.bytes.of_str("real-unseen-event") }] }
+        let wire_r2 = encode_step2_reply(r2)?
+        let parsed_r2 = decode_step2_reply(wire_r2)?
+        assert parsed_r2.events.len() == 1
     }
 }
 
-test "reconcile digest decoder fuzzing with std.Tape never panics" (seed: u64, mut t: std.Tape) {
+test "reconcile wire decoders fuzzing with std.Tape never panic" (seed: u64, mut t: std.Tape) {
     let _ = seed
     let len = t.pick(256)
     let buf = std.bytes.Bytes.new()
     for _ in 0..len {
         buf.push_byte(t.draw<u8>())
     }
-    let res = try decode_reconcile_digest(buf.view_of())
-    assert res is .Ok(_) || res is .Err(_)
+    let view = buf.view_of()
+    let r1 = try decode_reconcile_digest(view)
+    let r2 = try decode_step1_reply(view)
+    let r3 = try decode_step2_request(view)
+    let r4 = try decode_step2_reply(view)
+    assert (r1 is .Ok(_) || r1 is .Err(_))
+        && (r2 is .Ok(_) || r2 is .Err(_))
+        && (r3 is .Ok(_) || r3 is .Err(_))
+        && (r4 is .Ok(_) || r4 is .Err(_))
 }
 
 test "reconciliation integrates with signed SyncEvents and persists across EncryptedSqliteDb reopen" {
@@ -109,7 +139,7 @@ test "reconciliation integrates with signed SyncEvents and persists across Encry
             let local = ReconcileSet.load_from_db(mut db1, "room/r1")?
             assert local.len() == 0
             let stats = reconcile_pull(mut local, remote)
-            assert stats.events_sent == 2 && stats.duplicate_events_sent == 0
+            assert stats.events_sent == 2 && stats.duplicate_events_sent == 0 && stats.rejected_corrupt == 0
             local.persist_to_db(mut db1, "room/r1")?
         }
 
