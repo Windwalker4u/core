@@ -109,18 +109,38 @@ test "ext-media handles DirectLanHd (<100ms) and I2pRelayVoice fallback without 
         assert std.bytes.eq(plain2, "voice-2")
         assert std.bytes.eq(plain3, "voice-3")
 
-        // Reliable call-control stream handles codec negotiation, mute, and mid-call key rotation
+        // Reliable call-control stream: per-sender CodecNegotiate & SetMute, forged KeyRotate ignored,
+        // and early next-epoch SessionSalt buffered until authoritative local epoch rotation!
         let c1 = encode_control(.CodecNegotiate { audio_codec: "opus-dtx", video_codec: "av1", sample_rate_hz: 16000, max_bitrate_kbps: 12 })?
         let c2 = encode_control(.SetMute { audio_muted: true, video_muted: true })?
-        let c3 = encode_control(.KeyRotate { new_epoch: 2, revoked_slot: 9 })?
         i2p_ext.on_stream_data(node, sid, c1)
         i2p_ext.on_stream_data(node, sid, c2)
-        i2p_ext.on_stream_data(node, sid, c3)
-        assert i2p_ext.audio_codec == "opus-dtx"
-        assert i2p_ext.video_codec == "none" // video remains disabled in I2pRelayVoice
-        assert i2p_ext.audio_muted
+
+        // Alice's state updated, while Mallory's per-sender state remains independent (not muted!)
+        let alice_st = i2p_ext.peer_state(node)
+        let mallory_st = i2p_ext.peer_state(mallory)
+        assert alice_st.audio_codec == "opus-dtx"
+        assert alice_st.video_codec == "none"
+        assert alice_st.audio_muted
+        assert !mallory_st.audio_muted
+
+        // Forged KeyRotate from Mallory with u32::MAX MUST NOT change active_epoch or drop Alice's slot/salt!
+        let forged_rot = encode_control(.KeyRotate { new_epoch: 0xFFFFFFFFu32, revoked_slot: 1 })?
+        i2p_ext.on_stream_data(mallory, sid, forged_rot)
+        assert i2p_ext.active_epoch == 1
+        assert i2p_ext.rotation_hints == 1
+        let .Ok(still_alice_salt) = try i2p_ext.peer_salts.get(1) else { assert false; return }
+        assert std.bytes.eq(still_alice_salt, alice.local_session_salt)
+
+        // Early-arriving epoch-2 salt from Alice (before Bob rotates) is buffered and promoted on local rotation
+        let early_salt_e2 = [0xAAu8; 16]
+        let c_early = encode_control(.SessionSalt { sender_slot: 1, epoch: 2, session_salt: early_salt_e2 })?
+        i2p_ext.on_stream_data(node, sid, c_early)
+        assert i2p_ext.apply_local_epoch_rotation(2, 9)
         assert i2p_ext.active_epoch == 2
-        assert i2p_ext.control_events == 4
+        let .Ok(promoted_salt) = try i2p_ext.peer_salts.get(1) else { assert false; return }
+        assert std.bytes.eq(promoted_salt, early_salt_e2)
+        assert i2p_ext.control_events == 5
     }
 }
 

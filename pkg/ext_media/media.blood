@@ -349,42 +349,95 @@ pub fn send_media_datagram(
     }
 }
 
-/// Media extension (`bc/media/1`) managing reliable call-control state and unreliable datagram playout.
-pub struct MediaExtension {
-    pub profile: MediaTransportProfile,
+/// Per-sender codec and mute state so one peer's mute/codec update never overwrites another peer's.
+pub struct PeerMediaState {
     pub audio_codec: str,
     pub video_codec: str,
     pub sample_rate_hz: u32,
     pub max_bitrate_kbps: u32,
     pub audio_muted: bool,
     pub video_muted: bool,
+}
+
+@derive(Copy, std.Eq)
+priv struct PendingEpochSalt {
+    epoch: u32,
+    salt: [u8; 16],
+}
+
+priv fn node_id_key(id: bloodchat.core.NodeId) -> str {
+    let hex = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = id.bytes[i]
+        let hi = (b >> 4) & 0x0Fu8
+        let lo = b & 0x0Fu8
+        hex.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+        hex.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+    }
+    hex.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+/// Media extension (`bc/media/1`) managing reliable call-control state and unreliable datagram playout.
+/// Epoch transitions and slot revocations are driven authoritatively by `apply_local_epoch_rotation`
+/// (from the room's `GroupCipher`), never by unauthenticated peer `KeyRotate` hints.
+pub struct MediaExtension {
+    pub profile: MediaTransportProfile,
     pub active_epoch: u32,
     pub jitter: AdaptiveJitterBuffer,
     pub now_ms: u32,
     pub control_events: u64,
+    pub rotation_hints: u64,
+    pub last_hint_epoch: u32,
     pub slot_owners: Map<u16, bloodchat.core.NodeId>,
     pub peer_salts: Map<u16, [u8; 16]>,
+    priv pending_next_epoch_salts: Map<u16, PendingEpochSalt>,
+    pub peer_states: Map<str, PeerMediaState>,
 }
 
 pub fn MediaExtension.new(profile: MediaTransportProfile) -> MediaExtension {
+    MediaExtension {
+        profile,
+        active_epoch: 1,
+        jitter: AdaptiveJitterBuffer.for_profile(profile),
+        now_ms: 0,
+        control_events: 0,
+        rotation_hints: 0,
+        last_hint_epoch: 0,
+        slot_owners: Map.new<u16, bloodchat.core.NodeId>(),
+        peer_salts: Map.new<u16, [u8; 16]>(),
+        pending_next_epoch_salts: Map.new<u16, PendingEpochSalt>(),
+        peer_states: Map.new<str, PeerMediaState>(),
+    }
+}
+
+priv fn default_peer_state(profile: MediaTransportProfile) -> PeerMediaState {
     let (vcodec, kbps) = match profile {
         .DirectLanHd => ("av1", 2500u32)
         .I2pRelayVoice => ("none", 16u32)
     }
-    MediaExtension {
-        profile,
+    PeerMediaState {
         audio_codec: "opus",
         video_codec: vcodec,
         sample_rate_hz: 16000,
         max_bitrate_kbps: kbps,
         audio_muted: false,
         video_muted: profile == .I2pRelayVoice,
-        active_epoch: 1,
-        jitter: AdaptiveJitterBuffer.for_profile(profile),
-        now_ms: 0,
-        control_events: 0,
-        slot_owners: Map.new<u16, bloodchat.core.NodeId>(),
-        peer_salts: Map.new<u16, [u8; 16]>(),
+    }
+}
+
+/// Returns the current per-sender `PeerMediaState` (or profile defaults if unseen).
+pub fn MediaExtension.peer_state(ext: MediaExtension, peer: bloodchat.core.NodeId) -> PeerMediaState {
+    let k = node_id_key(peer)
+    match try ext.peer_states.get(k) {
+        .Ok(st) => PeerMediaState {
+            audio_codec: st.audio_codec.clone(),
+            video_codec: st.video_codec.clone(),
+            sample_rate_hz: st.sample_rate_hz,
+            max_bitrate_kbps: st.max_bitrate_kbps,
+            audio_muted: st.audio_muted,
+            video_muted: st.video_muted,
+        }
+        .Err(_) => default_peer_state(ext.profile)
     }
 }
 
@@ -394,39 +447,88 @@ pub fn MediaExtension.register_slot_owner(mut ext: MediaExtension, slot: u16, ow
     ext.slot_owners.insert(slot, owner)
 }
 
+/// Authoritative local epoch rotation (driven from the room's `GroupCipher` after verified
+/// membership revocation). Evicts `revoked_slot`, advances `active_epoch`, and promotes any
+/// early-arrived `pending_next_epoch_salts` matching `new_epoch`.
+pub fn MediaExtension.apply_local_epoch_rotation(
+    mut ext: MediaExtension,
+    new_epoch: u32,
+    revoked_slot: u16,
+) -> bool {
+    if new_epoch <= ext.active_epoch { return false }
+    ext.active_epoch = new_epoch
+    let _ = ext.slot_owners.remove(revoked_slot)
+    let _ = ext.peer_salts.remove(revoked_slot)
+    let _ = ext.pending_next_epoch_salts.remove(revoked_slot)
+
+    // Promote any early-arrived salts for `new_epoch` belonging to still-active slots.
+    let active_slots = ext.slot_owners.keys()
+    for i in 0..active_slots.len() {
+        let slot = active_slots[i]
+        if (try ext.pending_next_epoch_salts.get(slot)) is .Ok(pend) {
+            if pend.epoch == new_epoch {
+                ext.peer_salts.insert(slot, pend.salt)
+                let _ = ext.pending_next_epoch_salts.remove(slot)
+            }
+        }
+    }
+    true
+}
+
 pub fn MediaExtension.apply_control(mut ext: MediaExtension, sender: bloodchat.core.NodeId, msg: MediaControlMessage) -> bool {
+    let skey = node_id_key(sender)
     match msg {
         .CodecNegotiate { audio_codec, video_codec, sample_rate_hz, max_bitrate_kbps } => {
             ext.control_events += 1
-            ext.audio_codec = audio_codec.clone()
-            ext.video_codec = if ext.profile == .I2pRelayVoice { "none" } else { video_codec.clone() }
-            ext.sample_rate_hz = sample_rate_hz
-            ext.max_bitrate_kbps = max_bitrate_kbps
+            let cur = ext.peer_state(sender)
+            ext.peer_states.insert(skey, PeerMediaState {
+                audio_codec: audio_codec.clone(),
+                video_codec: if ext.profile == .I2pRelayVoice { "none" } else { video_codec.clone() },
+                sample_rate_hz,
+                max_bitrate_kbps,
+                audio_muted: cur.audio_muted,
+                video_muted: cur.video_muted,
+            })
             true
         }
         .SetMute { audio_muted, video_muted } => {
             ext.control_events += 1
-            ext.audio_muted = audio_muted
-            ext.video_muted = if ext.profile == .I2pRelayVoice { true } else { video_muted }
+            let cur = ext.peer_state(sender)
+            ext.peer_states.insert(skey, PeerMediaState {
+                audio_codec: cur.audio_codec,
+                video_codec: cur.video_codec,
+                sample_rate_hz: cur.sample_rate_hz,
+                max_bitrate_kbps: cur.max_bitrate_kbps,
+                audio_muted,
+                video_muted: if ext.profile == .I2pRelayVoice { true } else { video_muted },
+            })
             true
         }
-        .KeyRotate { new_epoch, revoked_slot } => {
+        .KeyRotate { new_epoch, revoked_slot: _ } => {
+            // Peer KeyRotate messages are advisory hints ONLY: never mutate `active_epoch` or
+            // evict slots here (prevents a malicious peer from breaking the call with u32::MAX).
             ext.control_events += 1
-            if new_epoch > ext.active_epoch {
-                ext.active_epoch = new_epoch
-                let _ = ext.slot_owners.remove(revoked_slot)
-                let _ = ext.peer_salts.remove(revoked_slot)
-            }
+            ext.rotation_hints += 1
+            ext.last_hint_epoch = new_epoch
             true
         }
         .SessionSalt { sender_slot, epoch, session_salt } => {
-            // Accept SessionSalt ONLY for the active epoch and ONLY from the peer owning `sender_slot`.
-            if epoch != ext.active_epoch { return false }
+            // Accept SessionSalt ONLY from the peer owning `sender_slot`.
             let .Ok(owner) = try ext.slot_owners.get(sender_slot) else { return false }
             if !std.bytes.eq(owner.bytes, sender.bytes) { return false }
-            ext.control_events += 1
-            ext.peer_salts.insert(sender_slot, session_salt)
-            true
+            if epoch == ext.active_epoch {
+                ext.control_events += 1
+                ext.peer_salts.insert(sender_slot, session_salt)
+                return true
+            }
+            // Buffer an early-arriving salt for the immediate next epoch (active_epoch + 1)
+            // so rotation race conditions never drop a peer's new-epoch salt.
+            if ext.active_epoch < 0xFFFFFFFFu32 && epoch == ext.active_epoch + 1 {
+                ext.control_events += 1
+                ext.pending_next_epoch_salts.insert(sender_slot, PendingEpochSalt { epoch, salt: session_salt })
+                return true
+            }
+            false
         }
     }
 }
