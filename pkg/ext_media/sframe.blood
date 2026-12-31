@@ -342,6 +342,7 @@ pub linear struct SFrameSession {
     priv revoked_epochs: Vec<u32>,
     priv active_salt_by_kid: Map<u64, [u8; 16]>,
     priv retired_salts: Map<str, bool>,
+    priv retired_salt_counts: Map<u64, u64>,
     priv replay_by_kid: Map<u64, SFrameReplayWindow>,
 }
 
@@ -362,6 +363,7 @@ pub fn SFrameSession.new(
         revoked_epochs: [],
         active_salt_by_kid: Map.new<u64, [u8; 16]>(),
         retired_salts: Map.new<str, bool>(),
+        retired_salt_counts: Map.new<u64, u64>(),
         replay_by_kid: Map.new<u64, SFrameReplayWindow>(),
     }
 }
@@ -429,7 +431,11 @@ pub fn SFrameSession.open_from_peer(
         fail .ReplayDetected
     }
 
-    if salt_changed && prev_salt_opt is .Some(_) && sess.retired_salts.len() >= SFRAME_MAX_RETIRED_SALTS {
+    let retired_for_kid: u64 = match try sess.retired_salt_counts.get(hdr.kid) {
+        .Ok(c) => c
+        .Err(_) => 0
+    }
+    if salt_changed && prev_salt_opt is .Some(_) && retired_for_kid >= SFRAME_MAX_RETIRED_SALTS {
         fail .TooLarge
     }
 
@@ -447,6 +453,7 @@ pub fn SFrameSession.open_from_peer(
     if salt_changed {
         if prev_salt_opt is .Some(old_salt) {
             sess.retired_salts.insert(kid_salt_key(verified_hdr.kid, old_salt), true)
+            sess.retired_salt_counts.insert(verified_hdr.kid, retired_for_kid + 1)
         }
     }
     sess.active_salt_by_kid.insert(verified_hdr.kid, peer_session_salt)
@@ -491,6 +498,7 @@ pub fn SFrameSession.rotate_from_group_cipher(
         revoked_epochs,
         active_salt_by_kid: _,
         retired_salts: _,
+        retired_salt_counts: _,
         replay_by_kid: _,
     } = sess
     SFrameKey.wipe(move local_key)
@@ -507,6 +515,7 @@ pub fn SFrameSession.rotate_from_group_cipher(
         revoked_epochs: next_revoked,
         active_salt_by_kid: Map.new<u64, [u8; 16]>(),
         retired_salts: Map.new<str, bool>(),
+        retired_salt_counts: Map.new<u64, u64>(),
         replay_by_kid: Map.new<u64, SFrameReplayWindow>(),
     }
 }
@@ -521,7 +530,30 @@ pub fn SFrameSession.wipe(move sess: SFrameSession) {
         revoked_epochs: _,
         active_salt_by_kid: _,
         retired_salts: _,
+        retired_salt_counts: _,
         replay_by_kid: _,
     } = sess
     SFrameKey.wipe(move local_key)
+}
+
+test "SFrameKey binds session_salt directly into the AEAD encryption key independently of the nonce" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let sec = [0x44u8; 32]
+        let salt_a = [0x11u8; 16]
+        let salt_b = [0x22u8; 16]
+        let ka = SFrameKey.derive_from_group("salt-key-room", 1, 1, sec, salt_a)
+        defer SFrameKey.wipe(move ka)
+        let kb = SFrameKey.derive_from_group("salt-key-room", 1, 1, sec, salt_b)
+        defer SFrameKey.wipe(move kb)
+
+        // Compare ka.aead_key and kb.aead_key using the EXACT SAME nonce and AAD!
+        let fixed_nonce = [0x55u8; 12]
+        let ct = bloodchat.crypto.Crypto.aead_seal(ka.aead_key, fixed_nonce, "same-aad", "same-msg")?
+        let ok_plain = bloodchat.crypto.Crypto.aead_open(ka.aead_key, fixed_nonce, "same-aad", ct)?
+        assert std.bytes.eq(ok_plain, "same-msg")
+        assert (try bloodchat.crypto.Crypto.aead_open(kb.aead_key, fixed_nonce, "same-aad", ct)) is .Err(_)
+    }
 }

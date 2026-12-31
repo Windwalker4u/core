@@ -219,12 +219,24 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
         let node_d = id_d.public.node_id
         assert !std.bytes.eq(node_a.bytes, pub_a)
 
-        let all_ids: Vec<MemberIdentity> = [
-            MemberIdentity.from_public(id_a.public),
-            MemberIdentity.from_public(id_b.public),
-            MemberIdentity.from_public(id_c.public),
-            MemberIdentity.from_public(id_d.public),
-        ]
+        // Forged PublicIdentity (Alice's Ed25519 key paired with Mallory's NodeId) MUST fail from_public!
+        let forged_pub = bloodchat.ext_identity.PublicIdentity {
+            node_id: node_c,
+            ed25519_pub: pub_a,
+            x25519_pub: id_a.public.x25519_pub,
+            mlkem768_pub: id_a.public.mlkem768_pub,
+            has_mlkem768: id_a.public.has_mlkem768,
+            relay_dest_pub: "",
+            relay_addr: .None,
+        }
+        assert (try MemberIdentity.from_public(forged_pub)) is .Err(.InvalidControl)
+
+        let id_a_ver = MemberIdentity.from_public(id_a.public)?
+        let id_b_ver = MemberIdentity.from_public(id_b.public)?
+        let id_c_ver = MemberIdentity.from_public(id_c.public)?
+        let id_d_ver = MemberIdentity.from_public(id_d.public)?
+        let all_ids: Vec<MemberIdentity> = [id_a_ver, id_b_ver, id_c_ver, id_d_ver]
+        let dup_ids: Vec<MemberIdentity> = [id_a_ver, id_a_ver, id_b_ver]
         let sid = bloodchat.core.StreamId { value: 7 }
 
         // Slot sorting check: reversed member list MUST yield identical canonical u16 slots!
@@ -251,6 +263,8 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
         assert slot_a1 == slot_a1_from_b
 
         let bob_ext = MediaExtension.new(.DirectLanHd)
+        // Duplicate Ed25519 entries in identities MUST be refused by sync_from_group_cipher!
+        assert !bob_ext.sync_from_group_cipher(gc_b1, dup_ids)
         assert bob_ext.sync_from_group_cipher(gc_b1, all_ids)
         assert bob_ext.take_outbound_salt_request() is .Some(.SaltRequest { epoch: 1 })
 
@@ -382,10 +396,55 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
                 fail e
             }
         }
+        // Before Bob rotates to epoch 2:
+        // - Non-member Dave sends an early epoch-2 salt -> must NOT be buffered or promoted on rotation!
+        // - Active member Alice sends a wrong-epoch (epoch 99) salt -> must NOT be buffered!
+        // - Carol floods 10 SaltRequests -> deduplicated to 1 entry, then cleared on epoch advance!
+        bob_ext.on_stream_data(node_d, sid, encode_control(.SessionSalt {
+            sender_slot: slot_a2,
+            epoch: 2,
+            session_salt: [0xEEu8; 16],
+        }) catch {
+            e => {
+                SFrameSession.wipe(move sf_a2)
+                SFrameSession.wipe(move sf_b1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
+                fail e
+            }
+        })
+        bob_ext.on_stream_data(node_a, sid, encode_control(.SessionSalt {
+            sender_slot: slot_a2,
+            epoch: 99,
+            session_salt: [0xDDu8; 16],
+        }) catch {
+            e => {
+                SFrameSession.wipe(move sf_a2)
+                SFrameSession.wipe(move sf_b1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
+                fail e
+            }
+        })
+        let req_spam_wire = encode_control(.SaltRequest { epoch: 1 }) catch {
+            e => {
+                SFrameSession.wipe(move sf_a2)
+                SFrameSession.wipe(move sf_b1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
+                fail e
+            }
+        }
+        let sr_i: u32 = 0
+        while sr_i < 10 {
+            bob_ext.on_stream_data(node_c, sid, req_spam_wire)
+            sr_i += 1
+        }
+        // Bob rotates directly from gc_b2: Carol's slot, peer_state, and salt_reply_targets are cleared,
+        // non-member/wrong-epoch early salts are NOT promoted, and Alice's real early epoch-2 salt promotes!
         bob_ext.on_stream_data(node_a, sid, c_salt_a2)
-
-        // Now Bob rotates directly from gc_b2: Carol's slot & peer_state are pruned, Alice's early salt promotes!
         assert bob_ext.sync_from_group_cipher(gc_b2, all_ids)
+        assert bob_ext.take_salt_reply_targets().is_empty()
         assert bob_ext.active_epoch == 2
         assert !bob_ext.peer_state(node_c).audio_muted // Carol's entry was pruned!
         assert member_slot_in_group(gc_b2, pub_c) is .None
@@ -452,10 +511,15 @@ test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, 
         }) catch { e => { SFrameSession.wipe(move sf_b2); fail e } }
         bob_ext.on_stream_data(node_d, sid, dave_salt_wire)
 
-        // Bob applies epoch 3 and sends the queued SaltRequest { epoch: 3 } to Dave
+        // Bob applies epoch 3 and sends the queued SaltRequest { epoch: 3 } to Dave (even if sent 5x, deduplicated to 1!)
         assert bob_ext.sync_from_group_cipher(gc_b3, all_ids)
+        // Verify Dave's rejected early epoch-3 salt was NOT promoted when Bob rotated to epoch 3!
+        assert (try bob_ext.peer_salts.get(slot_d3)) is .Err(_)
         let .Some(salt_req) = bob_ext.take_outbound_salt_request() else { SFrameSession.wipe(move sf_b2); assert false; return }
-        dave_ext.on_stream_data(node_b, sid, encode_control(salt_req) catch { e => { SFrameSession.wipe(move sf_b2); fail e } })
+        let salt_req_wire = encode_control(salt_req) catch { e => { SFrameSession.wipe(move sf_b2); fail e } }
+        dave_ext.on_stream_data(node_b, sid, salt_req_wire)
+        dave_ext.on_stream_data(node_b, sid, salt_req_wire)
+        dave_ext.on_stream_data(node_b, sid, salt_req_wire)
         let targets = dave_ext.take_salt_reply_targets()
         assert targets.len() == 1 && std.bytes.eq(targets[0].bytes, node_b.bytes)
 

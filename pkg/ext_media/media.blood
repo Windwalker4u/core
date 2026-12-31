@@ -586,11 +586,34 @@ pub struct MemberIdentity {
     pub node_id: bloodchat.core.NodeId,
 }
 
-pub fn MemberIdentity.from_public(pub_id: bloodchat.ext_identity.PublicIdentity) -> MemberIdentity {
+/// Verifies `pub_id.verify_node_id()` before constructing a `MemberIdentity` so a forged
+/// `(ed25519_pub, node_id)` pair can never hijack another member's media slot.
+pub fn MemberIdentity.from_public(
+    pub_id: bloodchat.ext_identity.PublicIdentity,
+) -> MemberIdentity needs { bloodchat.crypto.Crypto } fails { MediaError } {
+    if !pub_id.verify_node_id() {
+        fail .InvalidControl
+    }
     MemberIdentity {
         ed25519_pub: pub_id.ed25519_pub,
         node_id: pub_id.node_id,
     }
+}
+
+priv fn has_duplicate_ed25519(identities: Vec<MemberIdentity>) -> bool {
+    let n = identities.len()
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n {
+            if std.bytes.eq(identities[i].ed25519_pub, identities[j].ed25519_pub) {
+                return true
+            }
+            j += 1
+        }
+        i += 1
+    }
+    false
 }
 
 priv fn find_node_id_for_ed25519(
@@ -618,6 +641,7 @@ pub fn MediaExtension.sync_from_group_cipher(
     identities: Vec<MemberIdentity>,
 ) -> bool {
     if cipher.epoch < ext.active_epoch { return false }
+    if has_duplicate_ed25519(identities) { return false }
     let members = sorted_active_members(cipher)
     let next_owners = Map.new<u16, bloodchat.core.NodeId>()
     let active_node_keys = Map.new<str, bool>()
@@ -656,7 +680,18 @@ pub fn MediaExtension.sync_from_group_cipher(
     if advanced {
         ext.peer_salts = Map.new<u16, [u8; 16]>()
         ext.peer_jitters = Map.new<u16, AdaptiveJitterBuffer>()
+        ext.salt_reply_targets = []
         ext.promote_pending_salts(cipher.epoch)
+    } else {
+        // Prune any non-owners from salt_reply_targets so revoked members never stay queued.
+        let kept_targets: Vec<bloodchat.core.NodeId> = []
+        for i in 0..ext.salt_reply_targets.len() {
+            let t = ext.salt_reply_targets[i]
+            if (try active_node_keys.get(node_id_key(t))) is .Ok(_) {
+                kept_targets.push(t)
+            }
+        }
+        ext.salt_reply_targets = kept_targets
     }
     ext.pending_salt_request_epoch = .Some(cipher.epoch)
     true
@@ -731,10 +766,20 @@ pub fn MediaExtension.apply_control(mut ext: MediaExtension, sender: bloodchat.c
             false
         }
         .SaltRequest { epoch } => {
-            // Answer SaltRequest ONLY for active slot owners requesting the current epoch.
+            // Answer SaltRequest ONLY for active slot owners requesting the current epoch,
+            // keeping at most one pending reply entry per peer.
             if !ext.is_active_slot_owner(sender) || epoch != ext.active_epoch { return false }
             ext.control_events += 1
-            ext.salt_reply_targets.push(sender)
+            let already_queued = for i in 0..ext.salt_reply_targets.len() {
+                if std.bytes.eq(ext.salt_reply_targets[i].bytes, sender.bytes) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !already_queued {
+                ext.salt_reply_targets.push(sender)
+            }
             true
         }
     }
