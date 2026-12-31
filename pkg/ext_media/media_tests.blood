@@ -60,16 +60,32 @@ test "ext-media handles DirectLanHd (<100ms) and I2pRelayVoice fallback without 
         // DirectLanHd jitter target stays strictly < 100 ms
         let lan_ext = MediaExtension.new(.DirectLanHd)
         assert lan_ext.protocol_id() == "bc/media/1"
-        assert lan_ext.jitter.target_delay_ms < 100 && lan_ext.jitter.max_delay_ms < 100
+        let lan_jb = AdaptiveJitterBuffer.for_profile(.DirectLanHd)
+        assert lan_jb.target_delay_ms < 100 && lan_jb.max_delay_ms < 100
 
         // I2pRelayVoice receives out-of-order packets with seq=1 dropped -> zero head-of-line blocking!
         let i2p_ext = MediaExtension.new(.I2pRelayVoice)
         let node = bloodchat.core.NodeId { bytes: [1u8; 32] }
+        let mallory = bloodchat.core.NodeId { bytes: [9u8; 32] }
+        let sid = bloodchat.core.StreamId { value: 1 }
+
+        // Register Alice as owner of slot 1 BEFORE feeding datagrams (stranger datagrams are dropped)
+        i2p_ext.register_slot_owner(1, node)
         let dgrams = sent.with_mutex(|mut v: Vec<Vec<u8>>| {
             let out: Vec<Vec<u8>> = []
             for i in 0..v.len() { out.push(v[i].clone()) }
             out
         })
+        // Stranger Mallory sending seq=0xFFFFFFFE MUST be dropped and never silence Alice!
+        let stranger_pkt = encode_media_packet(MediaPacket {
+            kind: .Audio,
+            seq: 0xFFFFFFFEu32,
+            timestamp_ms: 0,
+            sframe_payload: encode_sframe_header(SFrameHeader { kid: make_sframe_kid(1, 1), ctr: 999999 }),
+        })?
+        i2p_ext.on_datagram(mallory, stranger_pkt)
+        assert i2p_ext.jitter_buffered_len(1) == 0
+
         // Skip dgrams[0] (video) and feed audio dgrams[1..4] with simulated 400-750ms I2P arrivals
         i2p_ext.on_tick(450000000)
         i2p_ext.on_datagram(node, dgrams[1])
@@ -78,27 +94,30 @@ test "ext-media handles DirectLanHd (<100ms) and I2pRelayVoice fallback without 
         i2p_ext.on_tick(710000000)
         i2p_ext.on_datagram(node, dgrams[3])
 
-        // Register Alice as owner of slot 1 and share her per-session salt over the control stream
-        let sid = bloodchat.core.StreamId { value: 1 }
-        let mallory = bloodchat.core.NodeId { bytes: [9u8; 32] }
-        i2p_ext.register_slot_owner(1, node)
         let c0 = encode_control(.SessionSalt { sender_slot: 1, epoch: 1, session_salt: alice.local_session_salt })?
         i2p_ext.on_stream_data(node, sid, c0)
 
-        // Mallory trying to overwrite Alice's slot 1 salt (or sending wrong epoch) MUST be rejected!
-        let bad_salt = encode_control(.SessionSalt { sender_slot: 1, epoch: 1, session_salt: [0xEEu8; 16] })?
-        i2p_ext.on_stream_data(mallory, sid, bad_salt)
-        let wrong_epoch_salt = encode_control(.SessionSalt { sender_slot: 1, epoch: 99, session_salt: [0xDDu8; 16] })?
-        i2p_ext.on_stream_data(node, sid, wrong_epoch_salt)
+        // Mallory trying to overwrite Alice's slot 1 salt, send early salt, or pollute peer_states MUST be rejected!
+        i2p_ext.on_stream_data(mallory, sid, encode_control(.SessionSalt { sender_slot: 1, epoch: 1, session_salt: [0xEEu8; 16] })?)
+        i2p_ext.on_stream_data(mallory, sid, encode_control(.SessionSalt { sender_slot: 1, epoch: 2, session_salt: [0xEFu8; 16] })?)
+        i2p_ext.on_stream_data(node, sid, encode_control(.SessionSalt { sender_slot: 1, epoch: 99, session_salt: [0xDDu8; 16] })?)
+        i2p_ext.on_stream_data(mallory, sid, encode_control(.CodecNegotiate { audio_codec: "spam", video_codec: "spam", sample_rate_hz: 8000, max_bitrate_kbps: 1 })?)
+        i2p_ext.on_stream_data(mallory, sid, encode_control(.SetMute { audio_muted: true, video_muted: true })?)
+        i2p_ext.on_stream_data(mallory, sid, encode_control(.SaltRequest { epoch: 1 })?)
+        assert i2p_ext.peer_states.len() == 0
+        assert i2p_ext.take_salt_reply_targets().is_empty()
 
         let .Ok(alice_salt) = try i2p_ext.peer_salts.get(1) else { assert false; return }
         assert std.bytes.eq(alice_salt, alice.local_session_salt)
 
-        // Decrypt in out-of-order arrival (p3 popped/opened or p0, p2, p3 — verify p3 BEFORE p2!)
-        assert i2p_ext.jitter.buffered_len() == 3
-        let .Some(p0) = i2p_ext.jitter.pop_next() else { assert false; return }
-        let .Some(p2) = i2p_ext.jitter.pop_next() else { assert false; return }
-        let .Some(p3) = i2p_ext.jitter.pop_next() else { assert false; return }
+        // Pop from Alice's per-sender jitter buffer (re-feed after initial salt reset)
+        i2p_ext.on_datagram(node, dgrams[1])
+        i2p_ext.on_datagram(node, dgrams[2])
+        i2p_ext.on_datagram(node, dgrams[3])
+        assert i2p_ext.jitter_buffered_len(1) == 3
+        let .Some(p0) = i2p_ext.pop_next_for_slot(1) else { assert false; return }
+        let .Some(p2) = i2p_ext.pop_next_for_slot(1) else { assert false; return }
+        let .Some(p3) = i2p_ext.pop_next_for_slot(1) else { assert false; return }
         assert p0.seq == 0 && p2.seq == 2 && p3.seq == 3
 
         // Open p3 before p2 to verify the 64-frame sliding replay window accepts late p2 once!
@@ -109,14 +128,12 @@ test "ext-media handles DirectLanHd (<100ms) and I2pRelayVoice fallback without 
         assert std.bytes.eq(plain2, "voice-2")
         assert std.bytes.eq(plain3, "voice-3")
 
-        // Reliable call-control stream: per-sender CodecNegotiate & SetMute, forged KeyRotate ignored,
-        // and early next-epoch SessionSalt buffered until authoritative local epoch rotation!
+        // Reliable call-control stream: per-sender CodecNegotiate & SetMute, forged KeyRotate ignored!
         let c1 = encode_control(.CodecNegotiate { audio_codec: "opus-dtx", video_codec: "av1", sample_rate_hz: 16000, max_bitrate_kbps: 12 })?
         let c2 = encode_control(.SetMute { audio_muted: true, video_muted: true })?
         i2p_ext.on_stream_data(node, sid, c1)
         i2p_ext.on_stream_data(node, sid, c2)
 
-        // Alice's state updated, while Mallory's per-sender state remains independent (not muted!)
         let alice_st = i2p_ext.peer_state(node)
         let mallory_st = i2p_ext.peer_state(mallory)
         assert alice_st.audio_codec == "opus-dtx"
@@ -131,50 +148,95 @@ test "ext-media handles DirectLanHd (<100ms) and I2pRelayVoice fallback without 
         assert i2p_ext.rotation_hints == 1
         let .Ok(still_alice_salt) = try i2p_ext.peer_salts.get(1) else { assert false; return }
         assert std.bytes.eq(still_alice_salt, alice.local_session_salt)
-
-        // Early-arriving epoch-2 salt from Alice (before Bob rotates) is buffered and promoted on local rotation
-        let early_salt_e2 = [0xAAu8; 16]
-        let c_early = encode_control(.SessionSalt { sender_slot: 1, epoch: 2, session_salt: early_salt_e2 })?
-        i2p_ext.on_stream_data(node, sid, c_early)
-        assert i2p_ext.apply_local_epoch_rotation(2, 9)
-        assert i2p_ext.active_epoch == 2
-        let .Ok(promoted_salt) = try i2p_ext.peer_salts.get(1) else { assert false; return }
-        assert std.bytes.eq(promoted_salt, early_salt_e2)
-        assert i2p_ext.control_events == 5
     }
 }
 
-test "MediaExtension and SFrameSession sync epochs and slots directly from ext_rooms.GroupCipher" {
+test "AdaptiveJitterBuffer handles seq and timestamp wrap-around, late, duplicate, and size limits without trapping" {
+    let jb = AdaptiveJitterBuffer.for_profile(.DirectLanHd)
+
+    // 1. Timestamps 0, 0xFFFFFFFF, 0 MUST NOT trap in EWMA jitter calculation!
+    assert jb.push(MediaPacket { kind: .Audio, seq: 0xFFFFFFFEu32, timestamp_ms: 0u32, sframe_payload: [1u8] }, 10u32)
+    assert jb.push(MediaPacket { kind: .Audio, seq: 0xFFFFFFFFu32, timestamp_ms: 0xFFFFFFFFu32, sframe_payload: [2u8] }, 20u32)
+    assert jb.push(MediaPacket { kind: .Audio, seq: 0u32, timestamp_ms: 0u32, sframe_payload: [3u8] }, 30u32)
+    assert jb.buffered_len() == 3
+
+    // 2. Popping seq=0xFFFFFFFE, 0xFFFFFFFF, 0 wraps next_playout_seq cleanly to 1 (zero trap!)
+    let .Some(w1) = jb.pop_next() else { assert false; return }
+    let .Some(w2) = jb.pop_next() else { assert false; return }
+    let .Some(w3) = jb.pop_next() else { assert false; return }
+    assert w1.seq == 0xFFFFFFFEu32 && w2.seq == 0xFFFFFFFFu32 && w3.seq == 0u32
+    assert jb.next_playout_seq == 1u32
+
+    // 3. Late packet (seq=0 after next_playout_seq=1) is dropped
+    assert !jb.push(MediaPacket { kind: .Audio, seq: 0u32, timestamp_ms: 0u32, sframe_payload: [0u8] }, 40u32)
+    assert jb.dropped_late == 1
+
+    // 4. Duplicate packet is dropped
+    assert jb.push(MediaPacket { kind: .Audio, seq: 1u32, timestamp_ms: 40u32, sframe_payload: [1u8] }, 50u32)
+    assert !jb.push(MediaPacket { kind: .Audio, seq: 1u32, timestamp_ms: 40u32, sframe_payload: [1u8] }, 55u32)
+    assert jb.dropped_duplicates == 1
+
+    // 5. Pushing beyond MAX_JITTER_PACKETS evicts oldest and stays strictly bounded at MAX_JITTER_PACKETS
+    let k: u32 = 2
+    while k < (MAX_JITTER_PACKETS.to_u32() + 6u32) {
+        assert jb.push(MediaPacket { kind: .Audio, seq: k, timestamp_ms: k * 20u32, sframe_payload: [1u8] }, k * 20u32 + 10u32)
+        k += 1
+    }
+    assert jb.buffered_len() == MAX_JITTER_PACKETS
+    assert jb.dropped_late > 1
+}
+
+priv layer DummyKemBackendMedia(): bloodchat.crypto.KemBackend {
+    fn generate(mut _pk: [u8], mut _sk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn encap(mut _ct: [u8], mut _ss: [u8], _pk: [u8], _coins: [u8]) -> i32 { -1 }
+    fn decap(mut _ss: [u8], _ct: [u8], _sk: [u8]) -> i32 { -1 }
+}
+
+test "MediaExtension and SFrameSession sync real IdentityRecord NodeIds, slots, revocations, and SaltRequest from GroupCipher" {
     provide {
         std.sys.Random.Live,
+        DummyKemBackendMedia,
         bloodchat.crypto.Crypto.PureBlood,
     } {
-        let sa = [1u8; 32]
-        let sb = [2u8; 32]
-        let sc = [3u8; 32]
-        let ka = bloodchat.crypto.SecretKey.take(mut sa)
-        defer bloodchat.crypto.SecretKey.wipe(move ka)
-        let kb = bloodchat.crypto.SecretKey.take(mut sb)
-        defer bloodchat.crypto.SecretKey.wipe(move kb)
-        let kc = bloodchat.crypto.SecretKey.take(mut sc)
-        defer bloodchat.crypto.SecretKey.wipe(move kc)
+        let valid_pub_b64 = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ=="
+        let id_a = bloodchat.ext_identity.IdentityRecord.generate(false, valid_pub_b64, [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move id_a)
+        let id_b = bloodchat.ext_identity.IdentityRecord.generate(false, valid_pub_b64, [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move id_b)
+        let id_c = bloodchat.ext_identity.IdentityRecord.generate(false, valid_pub_b64, [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move id_c)
+        let id_d = bloodchat.ext_identity.IdentityRecord.generate(false, valid_pub_b64, [])?
+        defer bloodchat.ext_identity.IdentityRecord.wipe(move id_d)
 
-        let pub_a = bloodchat.crypto.Crypto.sign_public(ka)
-        let pub_b = bloodchat.crypto.Crypto.sign_public(kb)
-        let pub_c = bloodchat.crypto.Crypto.sign_public(kc)
-        let node_a = bloodchat.core.NodeId { bytes: pub_a }
-        let node_c = bloodchat.core.NodeId { bytes: pub_c }
+        let pub_a = id_a.public.ed25519_pub
+        let pub_b = id_b.public.ed25519_pub
+        let pub_c = id_c.public.ed25519_pub
+        let pub_d = id_d.public.ed25519_pub
+        // Real BLAKE2s NodeIds (distinct from raw Ed25519 public keys!)
+        let node_a = id_a.public.node_id
+        let node_b = id_b.public.node_id
+        let node_c = id_c.public.node_id
+        let node_d = id_d.public.node_id
+        assert !std.bytes.eq(node_a.bytes, pub_a)
+
+        let all_ids: Vec<MemberIdentity> = [
+            MemberIdentity.from_public(id_a.public),
+            MemberIdentity.from_public(id_b.public),
+            MemberIdentity.from_public(id_c.public),
+            MemberIdentity.from_public(id_d.public),
+        ]
         let sid = bloodchat.core.StreamId { value: 7 }
 
+        // Slot sorting check: reversed member list MUST yield identical canonical u16 slots!
         let sec1 = [0x11u8; 32]
         let sec1_a = sec1
         let sec1_b = sec1
         let sec1_c = sec1
         let gc_a1 = bloodchat.ext_rooms.GroupCipher.init("call-room", pub_a, 1, mut sec1_a, [pub_a, pub_b, pub_c])?
-        let gc_b1 = bloodchat.ext_rooms.GroupCipher.init("call-room", pub_b, 1, mut sec1_b, [pub_a, pub_b, pub_c]) catch {
+        let gc_b1 = bloodchat.ext_rooms.GroupCipher.init("call-room", pub_b, 1, mut sec1_b, [pub_c, pub_b, pub_a]) catch {
             e => { bloodchat.ext_rooms.GroupCipher.wipe(move gc_a1); fail e }
         }
-        let gc_c1 = bloodchat.ext_rooms.GroupCipher.init("call-room", pub_c, 1, mut sec1_c, [pub_a, pub_b, pub_c]) catch {
+        let gc_c1 = bloodchat.ext_rooms.GroupCipher.init("call-room", pub_c, 1, mut sec1_c, [pub_b, pub_a, pub_c]) catch {
             e => {
                 bloodchat.ext_rooms.GroupCipher.wipe(move gc_a1)
                 bloodchat.ext_rooms.GroupCipher.wipe(move gc_b1)
@@ -183,10 +245,14 @@ test "MediaExtension and SFrameSession sync epochs and slots directly from ext_r
         }
         defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_c1)
 
-        let bob_ext = MediaExtension.new(.DirectLanHd)
-        assert bob_ext.sync_from_group_cipher(gc_b1)
         let .Some(slot_a1) = member_slot_in_group(gc_a1, pub_a) else { assert false; return }
+        let .Some(slot_a1_from_b) = member_slot_in_group(gc_b1, pub_a) else { assert false; return }
         let .Some(slot_c1) = member_slot_in_group(gc_c1, pub_c) else { assert false; return }
+        assert slot_a1 == slot_a1_from_b
+
+        let bob_ext = MediaExtension.new(.DirectLanHd)
+        assert bob_ext.sync_from_group_cipher(gc_b1, all_ids)
+        assert bob_ext.take_outbound_salt_request() is .Some(.SaltRequest { epoch: 1 })
 
         let sf_a1 = SFrameSession.from_group_cipher(gc_a1, sec1) catch {
             e => {
@@ -215,22 +281,46 @@ test "MediaExtension and SFrameSession sync epochs and slots directly from ext_r
         defer SFrameSession.wipe(move sf_c1)
 
         let e1_res: Option<Vec<u8>> = try {
-            // Alice publishes her epoch-1 salt on the reliable control stream; Bob opens her frame
-            let c_salt_a1 = encode_control(.SessionSalt {
+            // Alice & Carol both publish salts and mute states with their real BLAKE2s NodeIds
+            bob_ext.on_stream_data(node_a, sid, encode_control(.SessionSalt {
                 sender_slot: slot_a1,
                 epoch: 1,
                 session_salt: sf_a1.local_session_salt,
-            })?
-            bob_ext.on_stream_data(node_a, sid, c_salt_a1)
+            })?)
+            bob_ext.on_stream_data(node_c, sid, encode_control(.SetMute { audio_muted: true, video_muted: false })?)
+            assert bob_ext.peer_state(node_c).audio_muted
+
+            // Two speakers both sending seq=0 into independent per-sender jitter buffers -> zero loss!
             let f_a1 = sf_a1.seal("hello-epoch1", "audio/opus")?
+            let f_c1 = sf_c1.seal("carol-old-epoch", "audio/opus")?
+            bob_ext.on_datagram(node_a, encode_media_packet(MediaPacket { kind: .Audio, seq: 0, timestamp_ms: 0, sframe_payload: f_a1.clone() })?)
+            bob_ext.on_datagram(node_c, encode_media_packet(MediaPacket { kind: .Audio, seq: 0, timestamp_ms: 0, sframe_payload: f_c1.clone() })?)
+            // Cross-slot KID spoofing: Carol sends a datagram carrying Alice's SFrame KID -> dropped!
+            bob_ext.on_datagram(node_c, encode_media_packet(MediaPacket { kind: .Audio, seq: 1, timestamp_ms: 20, sframe_payload: f_a1.clone() })?)
+            assert bob_ext.jitter_buffered_len(slot_a1) == 1 && bob_ext.jitter_buffered_len(slot_c1) == 1
+
+            let .Some(pop_a) = bob_ext.pop_next_for_slot(slot_a1) else { assert false; fail MediaError.InvalidPacket }
             let .Ok(got_a1_salt) = try bob_ext.peer_salts.get(slot_a1) else { assert false; fail MediaError.InvalidControl }
-            let (_, plain_a1) = sf_b1.open_from_peer(slot_a1, sec1, got_a1_salt, f_a1, "audio/opus")?
+            let (_, plain_a1) = sf_b1.open_from_peer(slot_a1, sec1, got_a1_salt, pop_a.sframe_payload, "audio/opus")?
             assert std.bytes.eq(plain_a1, "hello-epoch1")
 
-            // Carol sends a forged KeyRotate -> ignored (epoch and slots stay driven by GroupCipher)
+            // Rejoin in same epoch: Alice gets a new salt and restarts at seq=0 -> jitter buffer resets cleanly!
+            let sf_a1_rejoin = SFrameSession.from_group_cipher(gc_a1, sec1)?
+            defer SFrameSession.wipe(move sf_a1_rejoin)
+            bob_ext.on_stream_data(node_a, sid, encode_control(.SessionSalt {
+                sender_slot: slot_a1,
+                epoch: 1,
+                session_salt: sf_a1_rejoin.local_session_salt,
+            })?)
+            let f_a1_re = sf_a1_rejoin.seal("alice-rejoined-seq0", "audio/opus")?
+            bob_ext.on_datagram(node_a, encode_media_packet(MediaPacket { kind: .Audio, seq: 0, timestamp_ms: 40, sframe_payload: f_a1_re })?)
+            let .Some(pop_re) = bob_ext.pop_next_for_slot(slot_a1) else { assert false; fail MediaError.InvalidPacket }
+            assert pop_re.seq == 0
+
+            // Carol sends a forged KeyRotate -> ignored
             bob_ext.on_stream_data(node_c, sid, encode_control(.KeyRotate { new_epoch: 999, revoked_slot: slot_a1 })?)
             assert bob_ext.active_epoch == 1
-            sf_c1.seal("carol-old-epoch", "audio/opus")?
+            f_c1
         }
         let .Some(carol_e1_frame) = e1_res else {
             SFrameSession.wipe(move sf_a1)
@@ -253,46 +343,130 @@ test "MediaExtension and SFrameSession sync epochs and slots directly from ext_r
                 fail e
             }
         }
-        defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
         let gc_b2 = bloodchat.ext_rooms.GroupCipher.rotate_on_revoke(move gc_b1, pub_c, mut sec2_b) catch {
             e => {
                 SFrameSession.wipe(move sf_a1)
                 SFrameSession.wipe(move sf_b1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
                 fail e
             }
         }
-        defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
 
         // Alice rotates first and sends her epoch-2 SessionSalt BEFORE Bob rotates
         let sf_a2 = SFrameSession.rotate_from_group_cipher(move sf_a1, gc_a2, sec2) catch {
-            e => { SFrameSession.wipe(move sf_b1); fail e }
+            e => {
+                SFrameSession.wipe(move sf_b1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
+                fail e
+            }
         }
-        defer SFrameSession.wipe(move sf_a2)
-        let .Some(slot_a2) = member_slot_in_group(gc_a2, pub_a) else { assert false; SFrameSession.wipe(move sf_b1); return }
+        let .Some(slot_a2) = member_slot_in_group(gc_a2, pub_a) else {
+            SFrameSession.wipe(move sf_a2)
+            SFrameSession.wipe(move sf_b1)
+            bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+            bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
+            assert false
+            return
+        }
         let c_salt_a2 = encode_control(.SessionSalt {
             sender_slot: slot_a2,
             epoch: 2,
             session_salt: sf_a2.local_session_salt,
         }) catch {
-            e => { SFrameSession.wipe(move sf_b1); fail e }
+            e => {
+                SFrameSession.wipe(move sf_a2)
+                SFrameSession.wipe(move sf_b1)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
+                fail e
+            }
         }
         bob_ext.on_stream_data(node_a, sid, c_salt_a2)
 
-        // Now Bob rotates directly from gc_b2: Carol is evicted and Alice's early epoch-2 salt promotes cleanly!
-        assert bob_ext.sync_from_group_cipher(gc_b2)
+        // Now Bob rotates directly from gc_b2: Carol's slot & peer_state are pruned, Alice's early salt promotes!
+        assert bob_ext.sync_from_group_cipher(gc_b2, all_ids)
         assert bob_ext.active_epoch == 2
+        assert !bob_ext.peer_state(node_c).audio_muted // Carol's entry was pruned!
         assert member_slot_in_group(gc_b2, pub_c) is .None
-        let sf_b2 = SFrameSession.rotate_from_group_cipher(move sf_b1, gc_b2, sec2)?
-        defer SFrameSession.wipe(move sf_b2)
+        // Older epoch in sync_from_group_cipher MUST be rejected (returns false, no regression)!
+        assert !bob_ext.sync_from_group_cipher(gc_c1, all_ids)
+        assert bob_ext.active_epoch == 2
 
-        let .Ok(promoted_a2_salt) = try bob_ext.peer_salts.get(slot_a2) else { assert false; return }
-        assert std.bytes.eq(promoted_a2_salt, sf_a2.local_session_salt)
-        let f_a2 = sf_a2.seal("hello-epoch2-after-revoke", "audio/opus")?
-        let (_, plain_a2) = sf_b2.open_from_peer(slot_a2, sec2, promoted_a2_salt, f_a2, "audio/opus")?
-        assert std.bytes.eq(plain_a2, "hello-epoch2-after-revoke")
+        let sf_b2 = SFrameSession.rotate_from_group_cipher(move sf_b1, gc_b2, sec2) catch {
+            e => {
+                SFrameSession.wipe(move sf_a2)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+                bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
+                fail e
+            }
+        }
 
-        // Revoked Carol's epoch-1 frame is refused with RevokedEpoch
-        assert (try sf_b2.open_from_peer(slot_c1, sec2, sf_c1.local_session_salt, carol_e1_frame, "audio/opus")) is .Err(.RevokedEpoch)
+        let e2_res: Option<bool> = try {
+            let .Ok(promoted_a2_salt) = try bob_ext.peer_salts.get(slot_a2) else { assert false; fail MediaError.InvalidControl }
+            assert std.bytes.eq(promoted_a2_salt, sf_a2.local_session_salt)
+            let f_a2 = sf_a2.seal("hello-epoch2-after-revoke", "audio/opus")?
+            let (_, plain_a2) = sf_b2.open_from_peer(slot_a2, sec2, promoted_a2_salt, f_a2, "audio/opus")?
+            assert std.bytes.eq(plain_a2, "hello-epoch2-after-revoke")
+            assert (try sf_b2.open_from_peer(slot_c1, sec2, sf_c1.local_session_salt, carol_e1_frame, "audio/opus")) is .Err(.RevokedEpoch)
+            true
+        }
+        if e2_res is .None {
+            SFrameSession.wipe(move sf_a2)
+            SFrameSession.wipe(move sf_b2)
+            bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+            bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
+            assert false
+            return
+        }
+
+        // Epoch 3: New member Dave joins -> Dave sends early salt before Bob syncs (refused),
+        // then Bob syncs and sends SaltRequest { epoch: 3 } -> Dave replies with his salt -> Bob hears Dave!
+        let sec3 = [0x33u8; 32]
+        let sec3_b = sec3
+        let sec3_d = sec3
+        bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+        SFrameSession.wipe(move sf_a2)
+        let gc_b3 = bloodchat.ext_rooms.GroupCipher.rotate_on_join(move gc_b2, pub_d, mut sec3_b) catch {
+            e => { SFrameSession.wipe(move sf_b2); fail e }
+        }
+        defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_b3)
+        let gc_d3 = bloodchat.ext_rooms.GroupCipher.init("call-room", pub_d, 3, mut sec3_d, [pub_a, pub_b, pub_d]) catch {
+            e => { SFrameSession.wipe(move sf_b2); fail e }
+        }
+        defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_d3)
+
+        let sf_d3 = SFrameSession.from_group_cipher(gc_d3, sec3) catch {
+            e => { SFrameSession.wipe(move sf_b2); fail e }
+        }
+        defer SFrameSession.wipe(move sf_d3)
+        let dave_ext = MediaExtension.new(.DirectLanHd)
+        assert dave_ext.sync_from_group_cipher(gc_d3, all_ids)
+        let .Some(slot_d3) = member_slot_in_group(gc_d3, pub_d) else { SFrameSession.wipe(move sf_b2); assert false; return }
+
+        // Dave's early salt arrives BEFORE Bob has applied epoch 3 -> refused by Bob
+        let dave_salt_wire = encode_control(.SessionSalt {
+            sender_slot: slot_d3,
+            epoch: 3,
+            session_salt: sf_d3.local_session_salt,
+        }) catch { e => { SFrameSession.wipe(move sf_b2); fail e } }
+        bob_ext.on_stream_data(node_d, sid, dave_salt_wire)
+
+        // Bob applies epoch 3 and sends the queued SaltRequest { epoch: 3 } to Dave
+        assert bob_ext.sync_from_group_cipher(gc_b3, all_ids)
+        let .Some(salt_req) = bob_ext.take_outbound_salt_request() else { SFrameSession.wipe(move sf_b2); assert false; return }
+        dave_ext.on_stream_data(node_b, sid, encode_control(salt_req) catch { e => { SFrameSession.wipe(move sf_b2); fail e } })
+        let targets = dave_ext.take_salt_reply_targets()
+        assert targets.len() == 1 && std.bytes.eq(targets[0].bytes, node_b.bytes)
+
+        // Dave replies with his SessionSalt -> Bob receives it and opens Dave's epoch-3 frame!
+        bob_ext.on_stream_data(node_d, sid, dave_salt_wire)
+        let sf_b3 = SFrameSession.rotate_from_group_cipher(move sf_b2, gc_b3, sec3)?
+        defer SFrameSession.wipe(move sf_b3)
+        let .Ok(got_d3_salt) = try bob_ext.peer_salts.get(slot_d3) else { assert false; return }
+        let f_d3 = sf_d3.seal("dave-joined-epoch3", "audio/opus")?
+        let (_, plain_d3) = sf_b3.open_from_peer(slot_d3, sec3, got_d3_salt, f_d3, "audio/opus")?
+        assert std.bytes.eq(plain_d3, "dave-joined-epoch3")
     }
 }
 

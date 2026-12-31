@@ -87,9 +87,30 @@ test "SFrame derives unique per-session keys/nonces, accepts out-of-order frames
             assert (try bob.open_from_peer(1, epoch1_secret, alice_salt1, f0, "audio/opus")) is .Err(.ReplayDetected)
             assert (try bob.open_from_peer(1, epoch1_secret, alice_salt1, f2, "audio/opus")) is .Err(.ReplayDetected)
 
+            // Salt is cryptographically part of the encryption key: same secret + different salt fails AuthFailed!
+            let wrong_salt = [0x99u8; 16]
+            let key_a = SFrameKey.derive_from_group("media-room", 1, 1, epoch1_secret, alice_salt1)
+            defer SFrameKey.wipe(move key_a)
+            let key_b = SFrameKey.derive_from_group("media-room", 1, 1, epoch1_secret, wrong_salt)
+            defer SFrameKey.wipe(move key_b)
+            let f_salt_check = key_a.seal_frame("salt-bound", "audio/opus")?
+            assert (try key_b.open_frame(f_salt_check, "audio/opus")) is .Err(.AuthFailed)
+
             // Wrong metadata AAD fails AEAD auth
             let f3 = alice.seal("opus-frame-3", "audio/opus")?
             assert (try bob.open_from_peer(1, epoch1_secret, alice_salt1, f3, "video/av1")) is .Err(.AuthFailed)
+
+            // Counter older than the 64-frame replay window MUST be rejected as ReplayDetected!
+            let f_old = alice.seal("too-old-frame", "audio/opus")? // ctr=4
+            let skip_i: u32 = 0
+            while skip_i < 66 {
+                let _ = alice.seal("advance", "audio/opus")?
+                skip_i += 1
+            }
+            let f_far = alice.seal("far-ahead", "audio/opus")? // ctr=71
+            let (h_far, p_far) = bob.open_from_peer(1, epoch1_secret, alice_salt1, f_far, "audio/opus")?
+            assert h_far.ctr == 71 && std.bytes.eq(p_far, "far-ahead")
+            assert (try bob.open_from_peer(1, epoch1_secret, alice_salt1, f_old, "audio/opus")) is .Err(.ReplayDetected)
 
             // Same-epoch rejoin test: Alice restarts in epoch 1 with a new session salt and ctr=0.
             // Bob MUST immediately accept Alice's new session frames at ctr=0 (no silence gap!)
@@ -109,28 +130,61 @@ test "SFrame derives unique per-session keys/nonces, accepts out-of-order frames
             fail e
         }
 
-        // Mid-call revocation -> rotate both active peers to epoch 2
-        let alice2 = SFrameSession.rotate_epoch(move alice, 2, epoch2_secret) catch {
+        // Mid-call revocation -> rotate both active peers to epoch 2 via GroupCipher
+        let pub_a = [1u8; 32]
+        let pub_b = [2u8; 32]
+        let sec2_gc_a = epoch2_secret
+        let sec2_gc_b = epoch2_secret
+        let gc_a2 = bloodchat.ext_rooms.GroupCipher.init("media-room", pub_a, 2, mut sec2_gc_a, [pub_a, pub_b]) catch {
+            e => { SFrameSession.wipe(move alice); SFrameSession.wipe(move bob); fail e }
+        }
+        defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_a2)
+        let gc_b2 = bloodchat.ext_rooms.GroupCipher.init("media-room", pub_b, 2, mut sec2_gc_b, [pub_a, pub_b]) catch {
+            e => { SFrameSession.wipe(move alice); SFrameSession.wipe(move bob); fail e }
+        }
+        defer bloodchat.ext_rooms.GroupCipher.wipe(move gc_b2)
+        let alice2 = SFrameSession.rotate_from_group_cipher(move alice, gc_a2, epoch2_secret) catch {
             e => { SFrameSession.wipe(move bob); fail e }
         }
         defer SFrameSession.wipe(move alice2)
-        let bob2 = SFrameSession.rotate_epoch(move bob, 2, epoch2_secret)?
+        let bob2 = SFrameSession.rotate_from_group_cipher(move bob, gc_b2, epoch2_secret)?
         defer SFrameSession.wipe(move bob2)
         let alice_salt2 = alice2.local_session_salt
+        let .Some(slot_a2) = member_slot_in_group(gc_a2, pub_a) else { assert false; return }
 
         // Old epoch-1 frame is rejected as RevokedEpoch!
-        assert (try bob2.open_from_peer(1, epoch2_secret, alice_salt1, f0, "audio/opus")) is .Err(.RevokedEpoch)
+        assert (try bob2.open_from_peer(slot_a2, epoch2_secret, alice_salt1, f0, "audio/opus")) is .Err(.RevokedEpoch)
 
         // Epoch-2 frame decrypts cleanly for active Bob
         let f_e2 = alice2.seal("opus-epoch-2", "audio/opus")?
-        let (hdr_e2, plain_e2) = bob2.open_from_peer(1, epoch2_secret, alice_salt2, f_e2, "audio/opus")?
+        let (hdr_e2, plain_e2) = bob2.open_from_peer(slot_a2, epoch2_secret, alice_salt2, f_e2, "audio/opus")?
         assert kid_epoch(hdr_e2.kid) == 2
         assert std.bytes.eq(plain_e2, "opus-epoch-2")
 
         // Excluded peer holding only epoch-1 secret fails AEAD auth even with known salt
-        let stale_key = SFrameKey.derive_from_group("media-room", 2, 1, epoch1_secret, alice_salt2)
+        let stale_key = SFrameKey.derive_from_group("media-room", 2, slot_a2, epoch1_secret, alice_salt2)
         defer SFrameKey.wipe(move stale_key)
         assert (try stale_key.open_frame(f_e2, "audio/opus")) is .Err(.AuthFailed)
+
+        // retired_salts cap prevents unbounded memory growth within a single epoch
+        let cap_rx = SFrameSession.new("cap-room", 1, 2, epoch1_secret)?
+        defer SFrameSession.wipe(move cap_rx)
+        let r_i: u64 = 0
+        while r_i <= SFRAME_MAX_RETIRED_SALTS {
+            let s_salt = [0u8; 16]
+            s_salt[0] = (r_i & 0xFFu64).to_u8()
+            s_salt[1] = ((r_i >> 8) & 0xFFu64).to_u8()
+            let tk = SFrameKey.derive_from_group("cap-room", 1, 1, epoch1_secret, s_salt)
+            defer SFrameKey.wipe(move tk)
+            let tf = tk.seal_frame("ping", "audio/opus")?
+            let _ = cap_rx.open_from_peer(1, epoch1_secret, s_salt, tf, "audio/opus")?
+            r_i += 1
+        }
+        let over_salt = [0xFFu8; 16]
+        let ok_k = SFrameKey.derive_from_group("cap-room", 1, 1, epoch1_secret, over_salt)
+        defer SFrameKey.wipe(move ok_k)
+        let ok_f = ok_k.seal_frame("over-cap", "audio/opus")?
+        assert (try cap_rx.open_from_peer(1, epoch1_secret, over_salt, ok_f, "audio/opus")) is .Err(.TooLarge)
     }
 }
 
