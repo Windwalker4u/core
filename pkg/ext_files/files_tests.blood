@@ -71,6 +71,19 @@ test "chunked E2EE file transfer resumes cleanly after simulated I2P tunnel drop
         mutated_plain[32768] = mutated_plain[32768] ^ 0xFFu8
         assert (try encrypt_chunk(manifest, sender_key, mutated_plain, 2)) is .Err(.HashMismatch)
 
+        // Tampered manifest root_hash MUST fail HashMismatch
+        let bad_root = parsed_manifest.root_hash
+        bad_root[0] = bad_root[0] ^ 0xFFu8
+        let bad_manifest = FileManifest {
+            transfer_id: parsed_manifest.transfer_id,
+            file_name: parsed_manifest.file_name.clone(),
+            total_size: parsed_manifest.total_size,
+            chunk_size: parsed_manifest.chunk_size,
+            chunk_hashes: parsed_manifest.chunk_hashes.clone(),
+            root_hash: bad_root,
+        }
+        assert (try verify_manifest(bad_manifest)) is .Err(.HashMismatch)
+
         // Path-traversal filenames are rejected
         assert (try build_manifest("../etc/passwd", plain, DEFAULT_I2P_CHUNK_SIZE)) is .Err(.InvalidManifest)
 

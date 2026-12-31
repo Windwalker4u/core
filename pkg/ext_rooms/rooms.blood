@@ -11,6 +11,7 @@ pub const MAX_CIPHERTEXT_LEN: u64 = 131072;
 pub const MAX_RATCHET_SKIP: u32 = 4096;
 pub const MAX_ARCHIVED_EPOCHS: u64 = 4;
 pub const MAX_LAMPORT_JUMP: u64 = 1000000;
+pub const MAX_PENDING_ORPHANS: u64 = 256;
 
 @derive(Copy, std.Eq)
 pub enum RoomError {
@@ -575,11 +576,85 @@ pub fn GroupCipher.is_active(cipher: GroupCipher, member: [u8; 32]) -> bool {
     contains_member(cipher.active_members, member) && !contains_member(cipher.revoked_members, member)
 }
 
-/// Adds a new member to `active_members` in-place without resetting the sender's salt or index.
-pub fn GroupCipher.add_member(mut cipher: GroupCipher, member: [u8; 32]) fails { RoomError } {
-    if cipher.is_revoked(member) { fail .MemberRevoked }
-    if !contains_member(cipher.active_members, member) {
-        cipher.active_members.push(member)
+/// Rotates to a new epoch when `joined_member` joins (or rejoins after a previous revocation).
+/// Every join starts a fresh epoch with a new secret so the joining member cannot read prior
+/// epochs, while allowing a previously revoked member to return via a new creator invite.
+pub fn GroupCipher.rotate_on_join(
+    move cipher: GroupCipher,
+    joined_member: [u8; 32],
+    mut new_epoch_secret: [u8; 32],
+) -> GroupCipher needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    let GroupCipher {
+        room_id,
+        local_pub,
+        epoch,
+        local_salt: _,
+        epoch_secret,
+        archived_epochs,
+        own_index: _,
+        active_members,
+        revoked_members,
+        seen_event_ids,
+    } = cipher
+
+    let next_archived: Vec<ArchivedEpoch> = []
+    let start_idx: u64 = if archived_epochs.len() >= MAX_ARCHIVED_EPOCHS {
+        archived_epochs.len() - (MAX_ARCHIVED_EPOCHS - 1)
+    } else {
+        0
+    }
+    let i: u64 = 0
+    while i < archived_epochs.len() {
+        if i >= start_idx {
+            next_archived.push(ArchivedEpoch {
+                epoch: archived_epochs[i].epoch,
+                epoch_secret: archived_epochs[i].epoch_secret.clone(),
+                members: archived_epochs[i].members.clone(),
+            })
+        }
+        archived_epochs[i].epoch_secret.zeroize()
+        i += 1
+    }
+    next_archived.push(ArchivedEpoch {
+        epoch,
+        epoch_secret,
+        members: active_members.clone(),
+    })
+
+    let next_active = active_members.clone()
+    if !contains_member(next_active, joined_member) {
+        next_active.push(joined_member)
+    }
+    let next_revoked: Vec<[u8; 32]> = []
+    for j in 0..revoked_members.len() {
+        if !eq_arr32(revoked_members[j], joined_member) {
+            next_revoked.push(revoked_members[j])
+        }
+    }
+
+    let next_epoch = epoch + 1
+    let next_salt = fresh_group_salt() catch {
+        e => {
+            for k in 0..next_archived.len() { next_archived[k].epoch_secret.zeroize() }
+            for k in 0..32 { new_epoch_secret[k] = 0u8 }
+            fail e
+        }
+    }
+    let sec_vec = std.bytes.Bytes.new()
+    sec_vec.push_bytes(new_epoch_secret)
+    for j in 0..32 { new_epoch_secret[j] = 0u8 }
+
+    GroupCipher {
+        room_id,
+        local_pub,
+        epoch: next_epoch,
+        local_salt: next_salt,
+        epoch_secret: sec_vec.into_vec(),
+        archived_epochs: next_archived,
+        own_index: 0,
+        active_members: next_active,
+        revoked_members: next_revoked,
+        seen_event_ids,
     }
 }
 
@@ -683,18 +758,18 @@ pub fn GroupCipher.open_event(
     cipher.open_verified_event(ev, false)?
 }
 
-/// Opens `ev` in the context of `dag`: permits a revoked member's pre-revocation event ONLY IF
-/// `dag` proves `ev` is a causal ancestor of that member's revocation event.
+/// Opens `ev` in the context of `dag`: checks that `ev` belongs to the DAG's canonical visible
+/// history (so a revoked member's pre-revocation ancestor opens cleanly, while post-revocation
+/// old-epoch posts are rejected).
 pub fn GroupCipher.open_event_in_dag(
     mut cipher: GroupCipher,
     ev: RoomEvent,
     dag: RoomDag,
 ) -> Vec<u8> needs { bloodchat.crypto.Crypto } fails { RoomError } {
-    let allow_revoked = if cipher.is_revoked(ev.author_pub) && ev.epoch < cipher.epoch {
-        dag.is_pre_revocation_ancestor(ev.event_id, ev.author_pub)
-    } else {
-        false
+    if !dag.is_event_visible(ev) {
+        fail .MemberRevoked
     }
+    let allow_revoked = cipher.is_revoked(ev.author_pub) && ev.epoch < cipher.epoch
     cipher.open_verified_event(ev, allow_revoked)?
 }
 
@@ -1014,74 +1089,105 @@ pub fn decode_room_event(raw: [u8]) -> RoomEvent fails { RoomError } {
     }
 }
 
-pub struct RevocationRecord {
+pub struct MembershipChange {
+    pub event_id: [u8; 32],
     pub member: [u8; 32],
-    pub revoke_event_id: [u8; 32],
+    pub is_join: bool,
     pub new_epoch: u32,
 }
 
-/// Per-room append-only Merkle DAG with ancestor-aware membership/revocation enforcement,
-/// arrival-order-independent parent-relative Lamport bounds, and deterministic topological ordering.
+/// Per-room append-only Merkle DAG with:
+/// - Bounded orphan waiting list (`pending_orphans`) so events are admitted only once all parents
+///   are present and parent-relative Lamport bounds always run identically regardless of arrival order.
+/// - Creator-authorized membership changes (`MemberJoin` / `MemberRevoke` signed by `creator_pub`).
+/// - Ancestor-derived visible history (`is_event_visible`), so `canonical_order`, `heads`, and
+///   `merkle_root` converge identically across all peers in every arrival order.
 pub struct RoomDag {
     pub room_id: str,
+    pub creator_pub: [u8; 32],
     pub events: Vec<RoomEvent>,
-    pub allowed_members: Vec<[u8; 32]>,
-    pub historical_members: Vec<[u8; 32]>,
-    pub revoked_members: Vec<[u8; 32]>,
-    pub revocations: Vec<RevocationRecord>,
+    pub pending_orphans: Vec<RoomEvent>,
+    pub initial_members: Vec<[u8; 32]>,
+    pub membership_changes: Vec<MembershipChange>,
     pub max_lamport_ts: u64,
     priv seen: Map<str, u64>,
+    priv pending_seen: Map<str, bool>,
 }
 
-pub fn RoomDag.new_with_members(room_id: str, members: Vec<[u8; 32]>) -> RoomDag fails { RoomError } {
+/// Creates a `RoomDag` with `creator_pub` as the room creator (authorized to emit join/revoke
+/// events) and `initial_members` as initial room members (always includes `creator_pub`).
+pub fn RoomDag.new_with_creator(
+    room_id: str,
+    creator_pub: [u8; 32],
+    initial_members: Vec<[u8; 32]>,
+) -> RoomDag fails { RoomError } {
     if !is_valid_room_id(room_id) { fail .InvalidEvent }
+    let init = initial_members.clone()
+    if !contains_member(init, creator_pub) {
+        init.push(creator_pub)
+    }
     RoomDag {
         room_id: room_id.clone(),
+        creator_pub,
         events: [],
-        allowed_members: members.clone(),
-        historical_members: members.clone(),
-        revoked_members: [],
-        revocations: [],
+        pending_orphans: [],
+        initial_members: init,
+        membership_changes: [],
         max_lamport_ts: 0,
         seen: Map.new<str, u64>(),
+        pending_seen: Map.new<str, bool>(),
     }
+}
+
+/// Convenience constructor using `members[0]` as `creator_pub`.
+pub fn RoomDag.new_with_members(room_id: str, members: Vec<[u8; 32]>) -> RoomDag fails { RoomError } {
+    let creator = if members.is_empty() { [0u8; 32] } else { members[0] }
+    RoomDag.new_with_creator(room_id, creator, members)?
 }
 
 pub fn RoomDag.new(room_id: str) -> RoomDag fails { RoomError } {
-    RoomDag.new_with_members(room_id, [])?
+    RoomDag.new_with_creator(room_id, [0u8; 32], [])?
 }
 
-/// Adds a member to the room DAG (refusing previously revoked members, matching `GroupCipher`).
-pub fn RoomDag.add_member(mut dag: RoomDag, member: [u8; 32]) fails { RoomError } {
-    if contains_member(dag.revoked_members, member) { fail .MemberRevoked }
-    if !contains_member(dag.allowed_members, member) {
-        dag.allowed_members.push(member)
-    }
-    if !contains_member(dag.historical_members, member) {
-        dag.historical_members.push(member)
-    }
-}
-
-/// Records a member revocation tied to `revoke_event_id` and `new_epoch`.
-/// Preserves `member` in `historical_members` so peers catching up after the revocation still
-/// converge on legitimate pre-revocation ancestor events while rejecting post-revocation posts.
-pub fn RoomDag.record_revocation(
+/// Applies a decrypted `MemberJoin` or `MemberRevoke` payload from `ev` ONLY IF `ev` is signed
+/// by `dag.creator_pub` (the room creator). Returns `true` if applied, `false` if unauthorized or ignored.
+pub fn RoomDag.apply_membership_event(
     mut dag: RoomDag,
-    member: [u8; 32],
-    revoke_event_id: [u8; 32],
-    new_epoch: u32,
-) {
-    let next: Vec<[u8; 32]> = []
-    for i in 0..dag.allowed_members.len() {
-        if !eq_arr32(dag.allowed_members[i], member) {
-            next.push(dag.allowed_members[i])
+    ev: RoomEvent,
+    payload: RoomPayload,
+) -> bool needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if ev.room_id != dag.room_id { fail .InvalidEvent }
+    verify_room_event(ev)?
+    if !eq_arr32(ev.author_pub, dag.creator_pub) {
+        return false
+    }
+    // Avoid recording duplicate membership changes for the same event_id
+    for i in 0..dag.membership_changes.len() {
+        if eq_arr32(dag.membership_changes[i].event_id, ev.event_id) {
+            return false
         }
     }
-    dag.allowed_members = next
-    if !contains_member(dag.revoked_members, member) {
-        dag.revoked_members.push(member)
+    match payload {
+        .MemberJoin { member, peer: _ } => {
+            dag.membership_changes.push(MembershipChange {
+                event_id: ev.event_id,
+                member,
+                is_join: true,
+                new_epoch: ev.epoch,
+            })
+            true
+        }
+        .MemberRevoke { member, new_epoch } => {
+            dag.membership_changes.push(MembershipChange {
+                event_id: ev.event_id,
+                member,
+                is_join: false,
+                new_epoch,
+            })
+            true
+        }
+        _ => false
     }
-    dag.revocations.push(RevocationRecord { member, revoke_event_id, new_epoch })
 }
 
 /// Returns true iff `ancestor_id` is reachable by walking parent links backward from `descendant_id`.
@@ -1106,21 +1212,69 @@ pub fn RoomDag.is_ancestor(dag: RoomDag, ancestor_id: [u8; 32], descendant_id: [
     false
 }
 
-/// Returns true iff `event_id` is a causal ancestor of `member`'s revocation event in `dag`.
-pub fn RoomDag.is_pre_revocation_ancestor(dag: RoomDag, event_id: [u8; 32], member: [u8; 32]) -> bool {
-    for i in 0..dag.revocations.len() {
-        let r = dag.revocations[i]
-        if eq_arr32(r.member, member) {
-            if dag.is_ancestor(event_id, r.revoke_event_id) {
-                return true
+/// Determines from `dag`'s full ancestor graph whether `ev` belongs to the canonical visible history:
+/// - Room creator events are always visible.
+/// - Non-creator author must be an initial member OR have a creator-signed `MemberJoin` ancestor.
+/// - For every creator-signed `MemberRevoke` of `ev.author_pub` present in `dag`, `ev` is visible
+///   iff `ev` is a causal ancestor of that revocation OR a causal descendant of a subsequent
+///   creator-signed `MemberJoin` (allowing a revoked member to return via a new invite).
+pub fn RoomDag.is_event_visible(dag: RoomDag, ev: RoomEvent) -> bool {
+    if eq_arr32(ev.author_pub, dag.creator_pub) {
+        return true
+    }
+    let was_admitted = contains_member(dag.initial_members, ev.author_pub)
+    if !was_admitted {
+        for i in 0..dag.membership_changes.len() {
+            let mc = dag.membership_changes[i]
+            if mc.is_join && eq_arr32(mc.member, ev.author_pub) && dag.has_event(mc.event_id) {
+                if dag.is_ancestor(mc.event_id, ev.event_id) {
+                    was_admitted = true
+                    break
+                }
             }
         }
     }
-    false
+    if !was_admitted {
+        return false
+    }
+
+    // Check every creator-signed revocation of `ev.author_pub` currently in the DAG.
+    for i in 0..dag.membership_changes.len() {
+        let rev = dag.membership_changes[i]
+        if !rev.is_join && eq_arr32(rev.member, ev.author_pub) && dag.has_event(rev.event_id) {
+            if dag.is_ancestor(ev.event_id, rev.event_id) {
+                // Legitimate pre-revocation event causally before `rev`.
+                continue
+            }
+            // Otherwise, allowed ONLY if a later creator-signed Join (after `rev`) is an ancestor of `ev`.
+            let rejoined_after = for j in 0..dag.membership_changes.len() {
+                let jn = dag.membership_changes[j]
+                if jn.is_join && eq_arr32(jn.member, ev.author_pub) && dag.has_event(jn.event_id) {
+                    if dag.is_ancestor(rev.event_id, jn.event_id) && dag.is_ancestor(jn.event_id, ev.event_id) {
+                        break true
+                    }
+                }
+            } else {
+                false
+            }
+            if !rejoined_after {
+                return false
+            }
+        }
+    }
+    true
 }
 
 pub fn RoomDag.len(dag: RoomDag) -> u64 {
     dag.events.len()
+}
+
+pub fn RoomDag.visible_len(dag: RoomDag) -> u64 {
+    let n: u64 = 0
+    for i in 0..dag.events.len() {
+        if dag.is_event_visible(dag.events[i]) { n += 1 }
+    }
+    n
 }
 
 pub fn RoomDag.has_event(dag: RoomDag, event_id: [u8; 32]) -> bool {
@@ -1128,46 +1282,32 @@ pub fn RoomDag.has_event(dag: RoomDag, event_id: [u8; 32]) -> bool {
     (try dag.seen.get(k)) is .Ok(_)
 }
 
-/// Verifies membership (ancestor-aware for revoked members), parent-relative Lamport bounds,
-/// content hash, and Ed25519 signature before inserting an event into the DAG.
-pub fn RoomDag.insert(mut dag: RoomDag, move ev: RoomEvent) -> bool needs { bloodchat.crypto.Crypto } fails { RoomError } {
-    if ev.room_id != dag.room_id { fail .InvalidEvent }
-    if !contains_member(dag.historical_members, ev.author_pub) { fail .UnknownSender }
-    // If author was revoked, accept ONLY pre-revocation events that are causal ancestors of the
-    // revocation event (so peers catching up after revocation converge identically, while a
-    // revoked member cannot post new old-epoch events!).
-    for i in 0..dag.revocations.len() {
-        let r = dag.revocations[i]
-        if eq_arr32(r.member, ev.author_pub) {
-            if ev.epoch >= r.new_epoch { fail .MemberRevoked }
-            if dag.has_event(r.revoke_event_id) && !dag.is_ancestor(ev.event_id, r.revoke_event_id) {
-                fail .MemberRevoked
-            }
+priv fn RoomDag.all_parents_present(dag: RoomDag, ev: RoomEvent) -> bool {
+    for i in 0..ev.parents.len() {
+        if !dag.has_event(ev.parents[i]) {
+            return false
         }
     }
+    true
+}
 
-    // Arrival-order-independent Lamport timestamp check (bound relative to event's own parents).
-    if ev.lamport_ts == 0u64 || ev.lamport_ts == 0xFFFFFFFFFFFFFFFFu64 { fail .InvalidEvent }
+priv fn RoomDag.admit_ready_event(mut dag: RoomDag, move ev: RoomEvent) -> bool fails { RoomError } {
+    let k = encode_hex(ev.event_id)
+    if (try dag.seen.get(k)) is .Ok(_) {
+        return false
+    }
+    // All parents are guaranteed present here -> parent-relative Lamport check ALWAYS runs!
     let parent_max: u64 = 0
-    let all_parents_known = true
     for i in 0..ev.parents.len() {
         let pk = encode_hex(ev.parents[i])
         if (try dag.seen.get(pk)) is .Ok(pidx) {
             if dag.events[pidx].lamport_ts > parent_max {
                 parent_max = dag.events[pidx].lamport_ts
             }
-        } else {
-            all_parents_known = false
         }
     }
-    if all_parents_known && ev.lamport_ts > parent_max && (ev.lamport_ts - parent_max) > MAX_LAMPORT_JUMP {
+    if ev.lamport_ts > parent_max && (ev.lamport_ts - parent_max) > MAX_LAMPORT_JUMP {
         fail .InvalidEvent
-    }
-
-    verify_room_event(ev)?
-    let k = encode_hex(ev.event_id)
-    if (try dag.seen.get(k)) is .Ok(_) {
-        return false
     }
     if ev.lamport_ts > dag.max_lamport_ts {
         dag.max_lamport_ts = ev.lamport_ts
@@ -1178,18 +1318,86 @@ pub fn RoomDag.insert(mut dag: RoomDag, move ev: RoomEvent) -> bool needs { bloo
     true
 }
 
-/// Returns the current DAG frontier (events with no children in the local DAG), sorted canonically.
+priv fn RoomDag.drain_ready_orphans(mut dag: RoomDag) {
+    loop {
+        let promoted = false
+        let still_pending: Vec<RoomEvent> = []
+        let next_pending_seen = Map.new<str, bool>()
+        for i in 0..dag.pending_orphans.len() {
+            let ev = dag.pending_orphans[i]
+            let cloned = RoomEvent {
+                event_id: ev.event_id,
+                room_id: ev.room_id.clone(),
+                epoch: ev.epoch,
+                author_pub: ev.author_pub,
+                sender_salt: ev.sender_salt,
+                msg_index: ev.msg_index,
+                parents: ev.parents.clone(),
+                lamport_ts: ev.lamport_ts,
+                ciphertext: ev.ciphertext.clone(),
+                signature: ev.signature,
+            }
+            if dag.all_parents_present(cloned) {
+                let res = try dag.admit_ready_event(move cloned)
+                if res is .Ok(_) {
+                    promoted = true
+                }
+            } else {
+                next_pending_seen.insert(encode_hex(cloned.event_id), true)
+                still_pending.push(move cloned)
+            }
+        }
+        dag.pending_orphans = still_pending
+        dag.pending_seen = next_pending_seen
+        if !promoted { break }
+    }
+}
+
+/// Verifies `ev`'s signature and timestamp bounds. If all parents are already in `dag`, admits
+/// `ev` immediately and promotes any waiting orphans; otherwise buffers `ev` in the bounded
+/// `pending_orphans` list until its parents arrive.
+pub fn RoomDag.insert(mut dag: RoomDag, move ev: RoomEvent) -> bool needs { bloodchat.crypto.Crypto } fails { RoomError } {
+    if ev.room_id != dag.room_id { fail .InvalidEvent }
+    if ev.lamport_ts == 0u64 || ev.lamport_ts == 0xFFFFFFFFFFFFFFFFu64 { fail .InvalidEvent }
+    verify_room_event(ev)?
+
+    let k = encode_hex(ev.event_id)
+    if (try dag.seen.get(k)) is .Ok(_) {
+        return false
+    }
+    if (try dag.pending_seen.get(k)) is .Ok(_) {
+        return false
+    }
+
+    if !dag.all_parents_present(ev) {
+        if dag.pending_orphans.len() >= MAX_PENDING_ORPHANS { fail .TooLarge }
+        dag.pending_seen.insert(k, true)
+        dag.pending_orphans.push(move ev)
+        return false
+    }
+
+    let inserted = dag.admit_ready_event(move ev)?
+    if inserted {
+        dag.drain_ready_orphans()
+    }
+    inserted
+}
+
+/// Returns the current visible DAG frontier (visible events with no visible children), sorted canonically.
 pub fn RoomDag.heads(dag: RoomDag) -> Vec<[u8; 32]> {
     let referenced = Map.new<str, bool>()
     for i in 0..dag.events.len() {
         let ev = dag.events[i]
+        if !dag.is_event_visible(ev) { continue }
         for j in 0..ev.parents.len() {
             referenced.insert(encode_hex(ev.parents[j]), true)
         }
     }
     let out: Vec<[u8; 32]> = []
     for i in 0..dag.events.len() {
-        let id = dag.events[i].event_id
+        let ev = dag.events[i]
+        if !dag.is_event_visible(ev) { continue }
+        let id = ev.event_id
         if (try referenced.get(encode_hex(id))) is .Err(_) {
             out.push(id)
         }
@@ -1197,7 +1405,7 @@ pub fn RoomDag.heads(dag: RoomDag) -> Vec<[u8; 32]> {
     sort_parents_canonical(out)
 }
 
-/// Returns up to `MAX_PARENTS` (16) canonical frontier heads for creating a new event,
+/// Returns up to `MAX_PARENTS` (16) canonical visible frontier heads for creating a new event,
 /// preventing `TooLarge` errors in busy rooms with more than 16 concurrent open heads.
 pub fn RoomDag.select_parents(dag: RoomDag) -> Vec<[u8; 32]> {
     let all_heads = dag.heads()
@@ -1213,34 +1421,40 @@ pub fn RoomDag.select_parents(dag: RoomDag) -> Vec<[u8; 32]> {
 
 /// Returns the next Lamport timestamp (overflow-safe `1 + max_lamport_ts`).
 pub fn RoomDag.next_lamport_ts(dag: RoomDag) -> u64 {
-    if dag.max_lamport_ts == 0xFFFFFFFFFFFFFFFFu64 {
-        0xFFFFFFFFFFFFFFFFu64
+    if dag.max_lamport_ts >= 0xFFFFFFFFFFFFFFFEu64 {
+        0xFFFFFFFFFFFFFFFEu64
     } else {
         dag.max_lamport_ts + 1
     }
 }
 
-/// Deterministic topological order of all events in the DAG.
+/// Deterministic topological order of all VISIBLE events in the DAG.
 /// Ties between concurrent branches are broken by `(lamport_ts, event_id)` lexicographically,
 /// guaranteeing identical convergence across all peers regardless of arrival order.
 pub fn RoomDag.canonical_order(dag: RoomDag) -> Vec<[u8; 32]> {
     let n = dag.events.len()
+    let visible: Vec<bool> = []
+    let visible_total: u64 = 0
+    for i in 0..n {
+        let v = dag.is_event_visible(dag.events[i])
+        visible.push(v)
+        if v { visible_total += 1 }
+    }
     let placed: Vec<bool> = []
     for _ in 0..n { placed.push(false) }
 
     let out: Vec<[u8; 32]> = []
     let placed_count: u64 = 0
-    while placed_count < n {
+    while placed_count < visible_total {
         let best: Option<u64> = .None
         for i in 0..n {
-            if placed[i] { continue }
-            // Check all parents that exist in this DAG are already placed.
+            if !visible[i] || placed[i] { continue }
             let ready = true
             let ev = dag.events[i]
             for j in 0..ev.parents.len() {
                 let pk = encode_hex(ev.parents[j])
                 if (try dag.seen.get(pk)) is .Ok(pidx) {
-                    if !placed[pidx] {
+                    if visible[pidx] && !placed[pidx] {
                         ready = false
                         break
                     }
@@ -1266,10 +1480,9 @@ pub fn RoomDag.canonical_order(dag: RoomDag) -> Vec<[u8; 32]> {
                 placed_count += 1
             }
             .None => {
-                // Cycle fallback (should not happen for valid cryptographic hashes): pick min unplaced.
                 let fallback: Option<u64> = .None
                 for i in 0..n {
-                    if placed[i] { continue }
+                    if !visible[i] || placed[i] { continue }
                     match fallback {
                         .None => { fallback = .Some(i) }
                         .Some(b) => {
