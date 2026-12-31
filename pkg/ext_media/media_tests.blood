@@ -24,9 +24,9 @@ test "ext-media handles DirectLanHd (<100ms) and I2pRelayVoice fallback without 
         defer std.sync.Shared.release_mutex(move sent)
 
         let epoch1_sec = [0x33u8; 32]
-        let alice = SFrameSession.new("call-room", 1, 1, epoch1_sec)
+        let alice = SFrameSession.new("call-room", 1, 1, epoch1_sec)?
         defer SFrameSession.wipe(move alice)
-        let bob = SFrameSession.new("call-room", 1, 2, epoch1_sec)
+        let bob = SFrameSession.new("call-room", 1, 2, epoch1_sec)?
         defer SFrameSession.wipe(move bob)
 
         provide { CaptureDatagramTransport(sent) } {
@@ -78,21 +78,28 @@ test "ext-media handles DirectLanHd (<100ms) and I2pRelayVoice fallback without 
         i2p_ext.on_tick(710000000)
         i2p_ext.on_datagram(node, dgrams[3])
 
+        // Share Alice's per-session salt over the reliable control stream first
+        let sid = bloodchat.core.StreamId { value: 1 }
+        let c0 = encode_control(.SessionSalt { sender_slot: 1, epoch: 1, session_salt: alice.local_session_salt })?
+        i2p_ext.on_stream_data(node, sid, c0)
+        let .Ok(alice_salt) = try i2p_ext.peer_salts.get(1) else { assert false; return }
+
+        // Decrypt in out-of-order arrival (p3 popped/opened or p0, p2, p3 — verify p3 BEFORE p2!)
         assert i2p_ext.jitter.buffered_len() == 3
         let .Some(p0) = i2p_ext.jitter.pop_next() else { assert false; return }
         let .Some(p2) = i2p_ext.jitter.pop_next() else { assert false; return }
         let .Some(p3) = i2p_ext.jitter.pop_next() else { assert false; return }
         assert p0.seq == 0 && p2.seq == 2 && p3.seq == 3
 
-        let (_, plain0) = bob.open_from_peer(1, epoch1_sec, p0.sframe_payload, "audio/opus")?
-        let (_, plain2) = bob.open_from_peer(1, epoch1_sec, p2.sframe_payload, "audio/opus")?
-        let (_, plain3) = bob.open_from_peer(1, epoch1_sec, p3.sframe_payload, "audio/opus")?
+        // Open p3 before p2 to verify the 64-frame sliding replay window accepts late p2 once!
+        let (_, plain3) = bob.open_from_peer(1, epoch1_sec, alice_salt, p3.sframe_payload, "audio/opus")?
+        let (_, plain2) = bob.open_from_peer(1, epoch1_sec, alice_salt, p2.sframe_payload, "audio/opus")?
+        let (_, plain0) = bob.open_from_peer(1, epoch1_sec, alice_salt, p0.sframe_payload, "audio/opus")?
         assert std.bytes.eq(plain0, "voice-0")
         assert std.bytes.eq(plain2, "voice-2")
         assert std.bytes.eq(plain3, "voice-3")
 
         // Reliable call-control stream handles codec negotiation, mute, and mid-call key rotation
-        let sid = bloodchat.core.StreamId { value: 1 }
         let c1 = encode_control(.CodecNegotiate { audio_codec: "opus-dtx", video_codec: "av1", sample_rate_hz: 16000, max_bitrate_kbps: 12 })?
         let c2 = encode_control(.SetMute { audio_muted: true, video_muted: true })?
         let c3 = encode_control(.KeyRotate { new_epoch: 2, revoked_slot: 9 })?
@@ -103,7 +110,7 @@ test "ext-media handles DirectLanHd (<100ms) and I2pRelayVoice fallback without 
         assert i2p_ext.video_codec == "none" // video remains disabled in I2pRelayVoice
         assert i2p_ext.audio_muted
         assert i2p_ext.active_epoch == 2
-        assert i2p_ext.control_events == 3
+        assert i2p_ext.control_events == 4
     }
 }
 

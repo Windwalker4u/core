@@ -40,7 +40,7 @@ test "RFC 9605 Appendix C.1 header encoding and decoding test vectors" {
     assert (try decode_sframe_header([])) is .Err(.InvalidHeader)
 }
 
-test "SFrame derives keys from PQ GroupCipher epoch and rejects revoked epochs, replays, and tampering" {
+test "SFrame derives unique per-session keys/nonces, accepts out-of-order frames once, and rejects revoked epochs" {
     provide {
         std.sys.Random.Live,
         bloodchat.crypto.Crypto.PureBlood,
@@ -48,24 +48,48 @@ test "SFrame derives keys from PQ GroupCipher epoch and rejects revoked epochs, 
         let epoch1_secret = [0x11u8; 32]
         let epoch2_secret = [0x22u8; 32]
 
-        let alice = SFrameSession.new("media-room", 1, 1, epoch1_secret)
-        let bob = SFrameSession.new("media-room", 1, 2, epoch1_secret)
+        // Regression test: two sessions with identical (room, epoch, slot, secret) MUST produce
+        // distinct session salts and completely different ciphertexts for the same plaintext at ctr=0!
+        let alice_call1 = SFrameSession.new("media-room", 1, 1, epoch1_secret)?
+        defer SFrameSession.wipe(move alice_call1)
+        let alice_call2 = SFrameSession.new("media-room", 1, 1, epoch1_secret)?
+        defer SFrameSession.wipe(move alice_call2)
+        assert !std.bytes.eq(alice_call1.local_session_salt, alice_call2.local_session_salt)
+        let dup_a = alice_call1.seal("same-frame", "audio/opus")?
+        let dup_b = alice_call2.seal("same-frame", "audio/opus")?
+        assert !std.bytes.eq(dup_a, dup_b)
 
-        // Epoch 1: Alice seals an Opus audio frame and Bob opens it cleanly
-        let f1 = alice.seal("opus-frame-1", "audio/opus") catch {
+        let alice = SFrameSession.new("media-room", 1, 1, epoch1_secret)?
+        let bob = SFrameSession.new("media-room", 1, 2, epoch1_secret) catch {
+            e => { SFrameSession.wipe(move alice); fail e }
+        }
+        let alice_salt1 = alice.local_session_salt
+
+        // Epoch 1: Alice seals frames ctr=0, ctr=1, ctr=2
+        let f0 = alice.seal("opus-frame-0", "audio/opus") catch {
             e => { SFrameSession.wipe(move alice); SFrameSession.wipe(move bob); fail e }
         }
         let open_res = try {
-            let (hdr1, plain1) = bob.open_from_peer(1, epoch1_secret, f1, "audio/opus")?
-            assert hdr1.ctr == 0
-            assert std.bytes.eq(plain1, "opus-frame-1")
+            let f1 = alice.seal("opus-frame-1", "audio/opus")?
+            let f2 = alice.seal("opus-frame-2", "audio/opus")?
 
-            // Replayed frame with ctr=0 is rejected
-            assert (try bob.open_from_peer(1, epoch1_secret, f1, "audio/opus")) is .Err(.ReplayDetected)
+            // Out-of-order delivery: ctr=2 arrives BEFORE ctr=0 and ctr=1!
+            let (hdr2, plain2) = bob.open_from_peer(1, epoch1_secret, alice_salt1, f2, "audio/opus")?
+            assert hdr2.ctr == 2 && std.bytes.eq(plain2, "opus-frame-2")
+
+            // Late frame ctr=0 and ctr=1 MUST still decrypt cleanly once within the 64-frame window
+            let (hdr0, plain0) = bob.open_from_peer(1, epoch1_secret, alice_salt1, f0, "audio/opus")?
+            assert hdr0.ctr == 0 && std.bytes.eq(plain0, "opus-frame-0")
+            let (hdr1, plain1) = bob.open_from_peer(1, epoch1_secret, alice_salt1, f1, "audio/opus")?
+            assert hdr1.ctr == 1 && std.bytes.eq(plain1, "opus-frame-1")
+
+            // Replaying any of ctr=0, ctr=1, ctr=2 is rejected as ReplayDetected
+            assert (try bob.open_from_peer(1, epoch1_secret, alice_salt1, f0, "audio/opus")) is .Err(.ReplayDetected)
+            assert (try bob.open_from_peer(1, epoch1_secret, alice_salt1, f2, "audio/opus")) is .Err(.ReplayDetected)
 
             // Wrong metadata AAD fails AEAD auth
-            let f2 = alice.seal("opus-frame-2", "audio/opus")?
-            assert (try bob.open_from_peer(1, epoch1_secret, f2, "video/av1")) is .Err(.AuthFailed)
+            let f3 = alice.seal("opus-frame-3", "audio/opus")?
+            assert (try bob.open_from_peer(1, epoch1_secret, alice_salt1, f3, "video/av1")) is .Err(.AuthFailed)
         }
         if open_res is .Err(e) {
             SFrameSession.wipe(move alice)
@@ -74,24 +98,27 @@ test "SFrame derives keys from PQ GroupCipher epoch and rejects revoked epochs, 
         }
 
         // Mid-call revocation -> rotate both active peers to epoch 2
-        let alice2 = SFrameSession.rotate_epoch(move alice, 2, epoch2_secret)
+        let alice2 = SFrameSession.rotate_epoch(move alice, 2, epoch2_secret) catch {
+            e => { SFrameSession.wipe(move bob); fail e }
+        }
         defer SFrameSession.wipe(move alice2)
-        let bob2 = SFrameSession.rotate_epoch(move bob, 2, epoch2_secret)
+        let bob2 = SFrameSession.rotate_epoch(move bob, 2, epoch2_secret)?
         defer SFrameSession.wipe(move bob2)
+        let alice_salt2 = alice2.local_session_salt
 
         // Old epoch-1 frame is rejected as RevokedEpoch!
-        assert (try bob2.open_from_peer(1, epoch2_secret, f1, "audio/opus")) is .Err(.RevokedEpoch)
+        assert (try bob2.open_from_peer(1, epoch2_secret, alice_salt1, f0, "audio/opus")) is .Err(.RevokedEpoch)
 
         // Epoch-2 frame decrypts cleanly for active Bob
-        let f3 = alice2.seal("opus-epoch-2", "audio/opus")?
-        let (hdr3, plain3) = bob2.open_from_peer(1, epoch2_secret, f3, "audio/opus")?
-        assert kid_epoch(hdr3.kid) == 2
-        assert std.bytes.eq(plain3, "opus-epoch-2")
+        let f_e2 = alice2.seal("opus-epoch-2", "audio/opus")?
+        let (hdr_e2, plain_e2) = bob2.open_from_peer(1, epoch2_secret, alice_salt2, f_e2, "audio/opus")?
+        assert kid_epoch(hdr_e2.kid) == 2
+        assert std.bytes.eq(plain_e2, "opus-epoch-2")
 
-        // Excluded peer holding only epoch-1 secret fails AEAD auth even if they manually derive key
-        let stale_key = SFrameKey.derive_from_group("media-room", 2, 1, epoch1_secret)
+        // Excluded peer holding only epoch-1 secret fails AEAD auth even with known salt
+        let stale_key = SFrameKey.derive_from_group("media-room", 2, 1, epoch1_secret, alice_salt2)
         defer SFrameKey.wipe(move stale_key)
-        assert (try stale_key.open_frame(f3, "audio/opus")) is .Err(.AuthFailed)
+        assert (try stale_key.open_frame(f_e2, "audio/opus")) is .Err(.AuthFailed)
     }
 }
 

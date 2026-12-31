@@ -98,11 +98,12 @@ pub fn decode_media_packet(raw: [u8]) -> MediaPacket fails { MediaError } {
     }
 }
 
-/// Reliable call-control stream messages (mute, codec negotiation, mid-call key rotation).
+/// Reliable call-control stream messages (codec negotiation, mute, key rotation, per-session salt).
 pub enum MediaControlMessage {
     CodecNegotiate { audio_codec: str, video_codec: str, sample_rate_hz: u32, max_bitrate_kbps: u32 },
     SetMute { audio_muted: bool, video_muted: bool },
     KeyRotate { new_epoch: u32, revoked_slot: u16 },
+    SessionSalt { sender_slot: u16, epoch: u32, session_salt: [u8; 16] },
 }
 
 pub fn encode_control(msg: MediaControlMessage) -> Vec<u8> fails { MediaError } {
@@ -131,6 +132,12 @@ pub fn encode_control(msg: MediaControlMessage) -> Vec<u8> fails { MediaError } 
             out.push_byte(3u8)
             push_u32_be_m(mut out, new_epoch)
             push_u16_be_m(mut out, revoked_slot)
+        }
+        .SessionSalt { sender_slot, epoch, session_salt } => {
+            out.push_byte(4u8)
+            push_u16_be_m(mut out, sender_slot)
+            push_u32_be_m(mut out, epoch)
+            out.push_bytes(session_salt)
         }
     }
     out.into_vec()
@@ -169,6 +176,14 @@ pub fn decode_control(raw: [u8]) -> MediaControlMessage fails { MediaError } {
         let new_epoch = read_u32_be_m(raw, 6)?
         let revoked_slot = read_u16_be_m(raw, 10)?
         return .KeyRotate { new_epoch, revoked_slot }
+    }
+    if tag == 4u8 {
+        if raw.len != 28 { fail .InvalidControl }
+        let sender_slot = read_u16_be_m(raw, 6)?
+        let epoch = read_u32_be_m(raw, 8)?
+        let session_salt = [0u8; 16]
+        for i in 0..16 { session_salt[i] = raw[12 + i] }
+        return .SessionSalt { sender_slot, epoch, session_salt }
     }
     fail .InvalidControl
 }
@@ -347,6 +362,7 @@ pub struct MediaExtension {
     pub jitter: AdaptiveJitterBuffer,
     pub now_ms: u32,
     pub control_events: u64,
+    pub peer_salts: Map<u16, [u8; 16]>,
 }
 
 pub fn MediaExtension.new(profile: MediaTransportProfile) -> MediaExtension {
@@ -366,6 +382,7 @@ pub fn MediaExtension.new(profile: MediaTransportProfile) -> MediaExtension {
         jitter: AdaptiveJitterBuffer.for_profile(profile),
         now_ms: 0,
         control_events: 0,
+        peer_salts: Map.new<u16, [u8; 16]>(),
     }
 }
 
@@ -386,6 +403,9 @@ pub fn MediaExtension.apply_control(mut ext: MediaExtension, msg: MediaControlMe
             if new_epoch > ext.active_epoch {
                 ext.active_epoch = new_epoch
             }
+        }
+        .SessionSalt { sender_slot, epoch: _, session_salt } => {
+            ext.peer_salts.insert(sender_slot, session_salt)
         }
     }
 }

@@ -11,9 +11,9 @@ test "pkg/audio VAD, MonoResampler, and Ring feed SFrame audio packets cleanly a
         assert pipe.pcm16_scratch.len() == 640
 
         let epoch_sec = [0x44u8; 32]
-        let alice = SFrameSession.new("voice-room", 1, 1, epoch_sec)
+        let alice = SFrameSession.new("voice-room", 1, 1, epoch_sec)?
         defer SFrameSession.wipe(move alice)
-        let bob = SFrameSession.new("voice-room", 1, 2, epoch_sec)
+        let bob = SFrameSession.new("voice-room", 1, 2, epoch_sec)?
         defer SFrameSession.wipe(move bob)
 
         // Generate one 20 ms chunk at 48 kHz (960 samples) of a clean tone
@@ -39,7 +39,7 @@ test "pkg/audio VAD, MonoResampler, and Ring feed SFrame audio packets cleanly a
 
         // Bob decrypts every emitted SFrame voice packet and verifies 640-byte PCM16 payload
         for j in 0..sealed_frames.len() {
-            let (hdr, plain) = bob.open_from_peer(1, epoch_sec, sealed_frames[j], "audio/pcm16")?
+            let (hdr, plain) = bob.open_from_peer(1, epoch_sec, alice.local_session_salt, sealed_frames[j], "audio/pcm16")?
             assert hdr.ctr == j
             assert plain.len() == 640
         }
