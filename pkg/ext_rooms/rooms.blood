@@ -1167,7 +1167,7 @@ pub fn RoomDag.apply_membership_event(
             return false
         }
     }
-    match payload {
+    let applied = match payload {
         .MemberJoin { member, peer: _ } => {
             dag.membership_changes.push(MembershipChange {
                 event_id: ev.event_id,
@@ -1188,6 +1188,75 @@ pub fn RoomDag.apply_membership_event(
         }
         _ => false
     }
+    if applied {
+        dag.drain_ready_orphans()
+    }
+    applied
+}
+
+priv fn RoomDag.is_known_member(dag: RoomDag, author_pub: [u8; 32]) -> bool {
+    if eq_arr32(author_pub, dag.creator_pub) || contains_member(dag.initial_members, author_pub) {
+        return true
+    }
+    for i in 0..dag.membership_changes.len() {
+        let mc = dag.membership_changes[i]
+        if mc.is_join && eq_arr32(mc.member, author_pub) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn RoomDag.is_author_admitted_by_ancestors(dag: RoomDag, ev: RoomEvent) -> bool {
+    if eq_arr32(ev.author_pub, dag.creator_pub) || contains_member(dag.initial_members, ev.author_pub) {
+        return true
+    }
+    for i in 0..dag.membership_changes.len() {
+        let mc = dag.membership_changes[i]
+        if mc.is_join && eq_arr32(mc.member, ev.author_pub) && dag.has_event(mc.event_id) {
+            for j in 0..ev.parents.len() {
+                let p = ev.parents[j]
+                if eq_arr32(p, mc.event_id) || dag.is_ancestor(mc.event_id, p) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn RoomDag.evict_non_member_orphan(mut dag: RoomDag) -> bool {
+    let victim: Option<u64> = for i in 0..dag.pending_orphans.len() {
+        if !dag.is_known_member(dag.pending_orphans[i].author_pub) {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(v_idx) = victim else { return false }
+    let next_pending: Vec<RoomEvent> = []
+    let next_seen = Map.new<str, bool>()
+    for i in 0..dag.pending_orphans.len() {
+        if i == v_idx { continue }
+        let ev = dag.pending_orphans[i]
+        let cloned = RoomEvent {
+            event_id: ev.event_id,
+            room_id: ev.room_id.clone(),
+            epoch: ev.epoch,
+            author_pub: ev.author_pub,
+            sender_salt: ev.sender_salt,
+            msg_index: ev.msg_index,
+            parents: ev.parents.clone(),
+            lamport_ts: ev.lamport_ts,
+            ciphertext: ev.ciphertext.clone(),
+            signature: ev.signature,
+        }
+        next_seen.insert(encode_hex(cloned.event_id), true)
+        next_pending.push(move cloned)
+    }
+    dag.pending_orphans = next_pending
+    dag.pending_seen = next_seen
+    true
 }
 
 /// Returns true iff `ancestor_id` is reachable by walking parent links backward from `descendant_id`.
@@ -1337,7 +1406,7 @@ priv fn RoomDag.drain_ready_orphans(mut dag: RoomDag) {
                 ciphertext: ev.ciphertext.clone(),
                 signature: ev.signature,
             }
-            if dag.all_parents_present(cloned) {
+            if dag.all_parents_present(cloned) && dag.is_author_admitted_by_ancestors(cloned) {
                 let res = try dag.admit_ready_event(move cloned)
                 if res is .Ok(_) {
                     promoted = true
@@ -1353,9 +1422,10 @@ priv fn RoomDag.drain_ready_orphans(mut dag: RoomDag) {
     }
 }
 
-/// Verifies `ev`'s signature and timestamp bounds. If all parents are already in `dag`, admits
-/// `ev` immediately and promotes any waiting orphans; otherwise buffers `ev` in the bounded
-/// `pending_orphans` list until its parents arrive.
+/// Verifies `ev`'s signature and timestamp bounds. If all parents are already in `dag` AND
+/// `ev`'s author is admitted by its ancestors, admits `ev` immediately and promotes any waiting
+/// orphans; otherwise buffers `ev` in the bounded `pending_orphans` list (evicting non-member
+/// entries first when full so outsiders cannot block room members).
 pub fn RoomDag.insert(mut dag: RoomDag, move ev: RoomEvent) -> bool needs { bloodchat.crypto.Crypto } fails { RoomError } {
     if ev.room_id != dag.room_id { fail .InvalidEvent }
     if ev.lamport_ts == 0u64 || ev.lamport_ts == 0xFFFFFFFFFFFFFFFFu64 { fail .InvalidEvent }
@@ -1369,8 +1439,11 @@ pub fn RoomDag.insert(mut dag: RoomDag, move ev: RoomEvent) -> bool needs { bloo
         return false
     }
 
-    if !dag.all_parents_present(ev) {
-        if dag.pending_orphans.len() >= MAX_PENDING_ORPHANS { fail .TooLarge }
+    if !dag.all_parents_present(ev) || !dag.is_author_admitted_by_ancestors(ev) {
+        if dag.pending_orphans.len() >= MAX_PENDING_ORPHANS {
+            if !dag.is_known_member(ev.author_pub) { fail .TooLarge }
+            if !dag.evict_non_member_orphan() { fail .TooLarge }
+        }
         dag.pending_seen.insert(k, true)
         dag.pending_orphans.push(move ev)
         return false
@@ -1419,12 +1492,23 @@ pub fn RoomDag.select_parents(dag: RoomDag) -> Vec<[u8; 32]> {
     out
 }
 
-/// Returns the next Lamport timestamp (overflow-safe `1 + max_lamport_ts`).
+/// Returns the next Lamport timestamp computed strictly from `select_parents()` (visible parents),
+/// so outsider or invisible events can never skew a member's next timestamp.
 pub fn RoomDag.next_lamport_ts(dag: RoomDag) -> u64 {
-    if dag.max_lamport_ts >= 0xFFFFFFFFFFFFFFFEu64 {
+    let parents = dag.select_parents()
+    let parent_max: u64 = 0
+    for i in 0..parents.len() {
+        let pk = encode_hex(parents[i])
+        if (try dag.seen.get(pk)) is .Ok(pidx) {
+            if dag.events[pidx].lamport_ts > parent_max {
+                parent_max = dag.events[pidx].lamport_ts
+            }
+        }
+    }
+    if parent_max >= 0xFFFFFFFFFFFFFFFEu64 {
         0xFFFFFFFFFFFFFFFEu64
     } else {
-        dag.max_lamport_ts + 1
+        parent_max + 1
     }
 }
 

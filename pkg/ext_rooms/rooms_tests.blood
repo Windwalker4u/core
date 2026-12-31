@@ -343,9 +343,9 @@ test "Merkle DAG enforces membership, bounds lamport_ts, and merges concurrent b
         let huge_ts_ev = create_room_event("dag-room", ka, huge_ts_sealed, [], 0xFFFFFFFFFFFFFFFFu64)?
 
         let dag1 = RoomDag.new_with_members("dag-room", members)?
-        assert dag1.insert(decode_room_event(encode_room_event(outsider_ev)?)?)?
+        assert !dag1.insert(decode_room_event(encode_room_event(outsider_ev)?)?)?
         assert !dag1.is_event_visible(outsider_ev)
-        assert dag1.visible_len() == 0
+        assert dag1.len() == 0 && dag1.visible_len() == 0
         assert (try dag1.insert(huge_ts_ev)) is .Err(.InvalidEvent)
 
         assert dag1.insert(decode_room_event(encode_room_event(root_ev)?)?)?
@@ -388,6 +388,64 @@ test "Merkle DAG enforces membership, bounds lamport_ts, and merges concurrent b
 
         let ext = RoomExtension.new()
         assert ext.protocol_id() == "bc/rooms/1"
+    }
+}
+
+test "outsider high-timestamp events and orphan flooding cannot block room members" {
+    provide {
+        std.sys.Random.Live,
+        bloodchat.crypto.Crypto.PureBlood,
+    } {
+        let sa = make_seed(40)
+        let so = make_seed(41)
+        let ka = bloodchat.crypto.SecretKey.take(mut sa)
+        defer bloodchat.crypto.SecretKey.wipe(move ka)
+        let ko = bloodchat.crypto.SecretKey.take(mut so)
+        defer bloodchat.crypto.SecretKey.wipe(move ko)
+        let pa = bloodchat.crypto.Crypto.sign_public(ka)
+        let po = bloodchat.crypto.Crypto.sign_public(ko)
+
+        let sec = make_seed(42)
+        let ca = GroupCipher.init("dos-room", pa, 1, mut sec, [pa])?
+        defer GroupCipher.wipe(move ca)
+        let osec = make_seed(43)
+        let co = GroupCipher.init("dos-room", po, 1, mut osec, [po])?
+        defer GroupCipher.wipe(move co)
+
+        // Case 1: two outsider events with lamport_ts 1,000,000 and 2,000,000 must NOT block Alice!
+        let dag = RoomDag.new_with_creator("dos-room", pa, [pa])?
+        assert dag.insert(create_room_event("dos-room", ka, ca.seal("one")?, [], 1)?)?
+        let o1 = create_room_event("dos-room", ko, co.seal("x")?, [], 1000000)?
+        let o1_id = o1.event_id
+        assert !dag.insert(move o1)?
+        assert !dag.insert(create_room_event("dos-room", ko, co.seal("y")?, [o1_id], 2000000)?)?
+        assert dag.visible_len() == 1
+        assert dag.next_lamport_ts() == 2
+        let mine = create_room_event("dos-room", ka, ca.seal("two")?, dag.select_parents(), dag.next_lamport_ts())?
+        assert dag.insert(move mine)?
+        assert dag.visible_len() == 2
+
+        // Case 2: outsider floods MAX_PENDING_ORPHANS (256) events with made-up parents;
+        // member Alice's out-of-order orphan STILL buffers (evicting an outsider entry) and promotes!
+        let flood_dag = RoomDag.new_with_creator("dos-room", pa, [pa])?
+        let fake_parent = [0xABu8; 32]
+        let i: u64 = 0
+        while i < MAX_PENDING_ORPHANS {
+            let spam = create_room_event("dos-room", ko, co.seal("spam-${i}")?, [fake_parent], 1)?
+            assert !flood_dag.insert(move spam)?
+            i += 1
+        }
+        assert flood_dag.pending_orphans.len() == MAX_PENDING_ORPHANS
+        // Extra outsider event is refused without displacing anyone
+        let extra_spam = create_room_event("dos-room", ko, co.seal("extra")?, [fake_parent], 1)?
+        assert (try flood_dag.insert(move extra_spam)) is .Err(.TooLarge)
+
+        // Member Alice's child arrives before its parent -> evicts an outsider orphan and buffers cleanly!
+        let a_parent = create_room_event("dos-room", ka, ca.seal("parent")?, [], 1)?
+        let a_child = create_room_event("dos-room", ka, ca.seal("child")?, [a_parent.event_id], 2)?
+        assert !flood_dag.insert(move a_child)?
+        assert flood_dag.insert(move a_parent)?
+        assert flood_dag.visible_len() == 2
     }
 }
 
